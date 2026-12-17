@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${EUID}" -eq 0 ]]; then
+  echo "Bitte als normaler Benutzer ausfuehren, nicht mit sudo." >&2
+  exit 1
+fi
+
+QUELLVERZEICHNIS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ZIELVERZEICHNIS="${HOME}/kuechenwaechter"
+DIENSTVERZEICHNIS="${HOME}/.config/systemd/user"
+
+sudo apt update
+sudo apt install --yes python3 mpv curl
+
+if [[ "${QUELLVERZEICHNIS}" != "${ZIELVERZEICHNIS}" ]]; then
+  mkdir -p "${ZIELVERZEICHNIS}"
+  install -m 0755 "${QUELLVERZEICHNIS}/kuechenwaechter.py" "${ZIELVERZEICHNIS}/kuechenwaechter.py"
+  install -m 0755 "${QUELLVERZEICHNIS}/alarm.py" "${ZIELVERZEICHNIS}/alarm.py"
+  install -m 0644 "${QUELLVERZEICHNIS}/alarm.wav" "${ZIELVERZEICHNIS}/alarm.wav"
+  install -m 0644 "${QUELLVERZEICHNIS}/alarm_ende.wav" "${ZIELVERZEICHNIS}/alarm_ende.wav"
+  install -m 0644 "${QUELLVERZEICHNIS}/test_kuechenwaechter.py" "${ZIELVERZEICHNIS}/test_kuechenwaechter.py"
+fi
+
+if [[ ! -f "${ZIELVERZEICHNIS}/config.json" ]]; then
+  install -m 0600 "${QUELLVERZEICHNIS}/config.json" "${ZIELVERZEICHNIS}/config.json"
+  echo "Konfiguration angelegt: ${ZIELVERZEICHNIS}/config.json"
+else
+  echo "Vorhandene Konfiguration bleibt unveraendert."
+fi
+
+mkdir -p "${DIENSTVERZEICHNIS}"
+install -m 0644 \
+  "${QUELLVERZEICHNIS}/systemd/kuechenwaechter.service" \
+  "${DIENSTVERZEICHNIS}/kuechenwaechter.service"
+
+systemctl --user daemon-reload
+sudo loginctl enable-linger "${USER}"
+systemctl --user enable --now kuechenwaechter.service
+
+echo
+echo "Installation abgeschlossen. Naechste Schritte:"
+echo "1. ${ZIELVERZEICHNIS}/config.json an das Geraet anpassen."
+echo "2. Shelly-WLAN und Bluetooth-Musikbox verbinden."
+echo "3. python3 ${ZIELVERZEICHNIS}/kuechenwaechter.py --pruefen"
+echo "4. systemctl --user restart kuechenwaechter.service"
+echo "5. systemctl --user status kuechenwaechter.service"

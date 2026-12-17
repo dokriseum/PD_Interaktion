@@ -1,0 +1,15 @@
+[Unit]
+Description=Lokaler Kuechenwaechter
+After=network-online.target bluetooth.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/kuechenwaechter
+ExecStart=/usr/bin/python3 %h/kuechenwaechter/kuechenwaechter.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

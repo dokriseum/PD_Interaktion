@@ -1,0 +1,10 @@
+{
+  "shelly_url": "http://192.168.33.1",
+  "schwellenwert_watt": 10.0,
+  "alarm_nach_sekunden": 60,
+  "abfrageintervall_sekunden": 2,
+  "http_timeout_sekunden": 3,
+  "alarm_datei": "alarm.wav",
+  "alarm_ende_datei": "alarm_ende.wav",
+  "audio_player": "auto"
+}
