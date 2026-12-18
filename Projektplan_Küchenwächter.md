@@ -113,10 +113,11 @@ Der Standard-Access-Point eines Shelly ist im Auslieferungszustand üblicherweis
 - `bluetoothctl` für die Bluetooth-Kopplung
 - PipeWire/PulseAudio-Werkzeuge für die Audioausgabe
 - Python 3
-- `mpv` für die Audiowiedergabe
+- `mpv` oder `aplay` aus `alsa-utils` für die Audiowiedergabe
 - Optional: `curl` für manuelle API-Tests
+- Optional für ein LCD 20x4 mit I²C-Adapter: `i2c-tools` und `python3-smbus`
 
-Das Python-Programm verwendet ausschließlich die Python-Standardbibliothek. Ein virtuelles Python-Environment oder zusätzliche pip-Pakete sind nicht erforderlich.
+Der Basisbetrieb des Python-Programms verwendet ausschließlich die Python-Standardbibliothek. Für die optionale LCD-Ansteuerung wird das Raspberry-Pi-Systempaket `python3-smbus` verwendet. Ein virtuelles Python-Environment oder zusätzliche pip-Pakete sind nicht erforderlich.
 
 ## 6. Rollen und parallele Arbeiten
 
@@ -176,7 +177,7 @@ Die Zeitangaben sind Richtwerte für einen ersten Aufbau und keine Zusagen.
 ```bash
 sudo apt update
 sudo apt full-upgrade
-sudo apt install mpv curl
+sudo apt install mpv alsa-utils curl
 sudo reboot
 ```
 

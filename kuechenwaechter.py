@@ -19,6 +19,8 @@ from typing import Any, Dict, Optional
 from urllib.error import URLError
 from urllib.parse import urlparse
 
+from lcd import Lcd2004, LcdFehler, anzeige_zeilen
+
 
 BASISVERZEICHNIS = Path(__file__).resolve().parent
 PROTOKOLL = logging.getLogger("kuechenwaechter")
@@ -46,6 +48,10 @@ class Konfiguration:
     alarm_datei: str = "alarm.wav"
     alarm_ende_datei: str = "alarm_ende.wav"
     audio_player: str = "auto"
+    audio_geraet: str = ""
+    lcd_aktiviert: bool = False
+    lcd_i2c_bus: int = 1
+    lcd_i2c_adresse: str = "0x27"
 
     def __post_init__(self) -> None:
         adresse = urlparse(self.shelly_url)
@@ -77,10 +83,32 @@ class Konfiguration:
             wert = getattr(self, name)
             if not isinstance(wert, str) or not wert.strip():
                 raise Konfigurationsfehler(f"{name} darf nicht leer sein.")
-        if self.audio_player not in ("auto", "mpv", "afplay"):
+        if self.audio_player not in ("auto", "mpv", "afplay", "aplay"):
             raise Konfigurationsfehler(
-                "audio_player muss auto, mpv oder afplay sein."
+                "audio_player muss auto, mpv, afplay oder aplay sein."
             )
+        if not isinstance(self.audio_geraet, str):
+            raise Konfigurationsfehler("audio_geraet muss eine Zeichenkette sein.")
+        if not isinstance(self.lcd_aktiviert, bool):
+            raise Konfigurationsfehler("lcd_aktiviert muss true oder false sein.")
+        if (
+            isinstance(self.lcd_i2c_bus, bool)
+            or not isinstance(self.lcd_i2c_bus, int)
+            or self.lcd_i2c_bus < 0
+        ):
+            raise Konfigurationsfehler("lcd_i2c_bus muss eine nichtnegative Ganzzahl sein.")
+        self.lcd_adresse()
+
+    def lcd_adresse(self) -> int:
+        try:
+            adresse = int(self.lcd_i2c_adresse, 0)
+        except (TypeError, ValueError) as fehler:
+            raise Konfigurationsfehler(
+                "lcd_i2c_adresse muss beispielsweise 0x27 oder 0x3F sein."
+            ) from fehler
+        if not 0x03 <= adresse <= 0x77:
+            raise Konfigurationsfehler("lcd_i2c_adresse muss zwischen 0x03 und 0x77 liegen.")
+        return adresse
 
     @classmethod
     def laden(cls, pfad: Path) -> "Konfiguration":
@@ -193,6 +221,7 @@ class AlarmLogik:
     def __init__(self, konfiguration: Konfiguration):
         self.konfiguration = konfiguration
         self.ueber_schwelle_seit: Optional[float] = None
+        self.alarm_gestartet_um: Optional[float] = None
         self.alarm_aktiv = False
 
     def bei_messfehler(self) -> None:
@@ -208,6 +237,7 @@ class AlarmLogik:
 
         if leistung_watt < self.konfiguration.schwellenwert_watt:
             self.ueber_schwelle_seit = None
+            self.alarm_gestartet_um = None
             if self.alarm_aktiv:
                 self.alarm_aktiv = False
                 return AlarmEreignis.STOPPEN
@@ -219,15 +249,23 @@ class AlarmLogik:
         dauer = jetzt - self.ueber_schwelle_seit
         if not self.alarm_aktiv and dauer >= self.konfiguration.alarm_nach_sekunden:
             self.alarm_aktiv = True
+            self.alarm_gestartet_um = jetzt
             return AlarmEreignis.STARTEN
         return None
 
 
 class AudioAlarm:
-    def __init__(self, datei: Path, ende_datei: Path, player: str = "auto"):
+    def __init__(
+        self,
+        datei: Path,
+        ende_datei: Path,
+        player: str = "auto",
+        geraet: str = "",
+    ):
         self.datei = datei
         self.ende_datei = ende_datei
         self.player = player
+        self.geraet = geraet
         self._sperre = threading.Lock()
         self._daueraktiv = False
         self._prozess = None
@@ -245,7 +283,15 @@ class AudioAlarm:
             raise Audiofehler(f"Audioplayer fehlt: {player}")
 
         if player == "mpv":
-            return [programm, "--no-terminal", "--really-quiet", "--", str(datei)]
+            befehl = [programm, "--no-terminal", "--really-quiet"]
+            if self.geraet:
+                befehl.append(f"--audio-device={self.geraet}")
+            return befehl + ["--", str(datei)]
+        if player == "aplay":
+            befehl = [programm]
+            if self.geraet:
+                befehl += ["-D", self.geraet]
+            return befehl + [str(datei)]
         return [programm, str(datei)]
 
     def pruefen(self) -> None:
@@ -344,40 +390,87 @@ def ende_pfad(cfg: Konfiguration) -> Path:
     return pfad if pfad.is_absolute() else BASISVERZEICHNIS / pfad
 
 
+def lcd_aktualisieren(
+    lcd: Optional[Lcd2004],
+    cfg: Konfiguration,
+    logik: AlarmLogik,
+    leistung: Optional[float],
+    jetzt: float,
+    messfehler: bool = False,
+) -> None:
+    if lcd is None:
+        return
+    aktiv_sekunden = None
+    startpunkt = (
+        logik.alarm_gestartet_um
+        if logik.alarm_aktiv
+        else logik.ueber_schwelle_seit
+    )
+    if not messfehler and startpunkt is not None:
+        aktiv_sekunden = max(0.0, jetzt - startpunkt)
+    try:
+        lcd.anzeigen(
+            leistung,
+            cfg.schwellenwert_watt,
+            aktiv_sekunden,
+            cfg.alarm_nach_sekunden,
+            logik.alarm_aktiv,
+            messfehler,
+        )
+    except LcdFehler as fehler:
+        PROTOKOLL.error("LCD: %s", fehler)
+
+
 def ueberwachung(
     cfg: Konfiguration,
     shelly: Shelly,
     audio: AudioAlarm,
     stopp: threading.Event,
+    lcd: Optional[Lcd2004] = None,
 ) -> None:
     logik = AlarmLogik(cfg)
+    naechste_messung = None
+    letzte_leistung = None
+    messfehler = False
     PROTOKOLL.info("Kuechenwaechter gestartet. Schwellenwert: %.1f W", cfg.schwellenwert_watt)
 
     while not stopp.is_set():
-        try:
-            leistung = shelly.lese_leistung()
-            PROTOKOLL.info("Leistung: %.1f W", leistung)
-            ereignis = logik.aktualisieren(leistung, time.monotonic())
-            if ereignis == AlarmEreignis.STARTEN:
-                PROTOKOLL.warning(
-                    "Daueralarm gestartet: Schwellenwert seit %g Sekunden erreicht.",
-                    cfg.alarm_nach_sekunden,
-                )
-                audio.daueralarm_starten()
-            elif ereignis == AlarmEreignis.STOPPEN:
-                PROTOKOLL.warning(
-                    "Leistung unter Schwellenwert: Daueralarm gestoppt, Endton folgt."
-                )
-                audio.daueralarm_stoppen()
-                try:
-                    audio.ende_abspielen()
-                except Audiofehler as fehler:
-                    PROTOKOLL.error("%s", fehler)
-        except Messfehler as fehler:
-            logik.bei_messfehler()
-            PROTOKOLL.error("Messfehler: %s", fehler)
+        jetzt = time.monotonic()
+        if naechste_messung is None or jetzt >= naechste_messung:
+            try:
+                leistung = shelly.lese_leistung()
+                PROTOKOLL.info("Leistung: %.1f W", leistung)
+                letzte_leistung = leistung
+                messfehler = False
+                ereignis = logik.aktualisieren(leistung, jetzt)
+                if ereignis == AlarmEreignis.STARTEN:
+                    PROTOKOLL.warning(
+                        "Daueralarm gestartet: Schwellenwert seit %g Sekunden erreicht.",
+                        cfg.alarm_nach_sekunden,
+                    )
+                    audio.daueralarm_starten()
+                elif ereignis == AlarmEreignis.STOPPEN:
+                    PROTOKOLL.warning(
+                        "Leistung unter Schwellenwert: Daueralarm gestoppt, Endton folgt."
+                    )
+                    audio.daueralarm_stoppen()
+                    try:
+                        audio.ende_abspielen()
+                    except Audiofehler as fehler:
+                        PROTOKOLL.error("%s", fehler)
+            except Messfehler as fehler:
+                logik.bei_messfehler()
+                messfehler = True
+                PROTOKOLL.error("Messfehler: %s", fehler)
+            naechste_messung = jetzt + cfg.abfrageintervall_sekunden
 
-        stopp.wait(cfg.abfrageintervall_sekunden)
+        lcd_aktualisieren(
+            lcd, cfg, logik, letzte_leistung, jetzt, messfehler=messfehler
+        )
+        wartezeit = cfg.abfrageintervall_sekunden
+        if lcd is not None:
+            wartezeit = min(1.0, wartezeit)
+        stopp.wait(wartezeit)
 
 
 def argumente() -> argparse.Namespace:
@@ -391,12 +484,17 @@ def argumente() -> argparse.Namespace:
     parser.add_argument(
         "--pruefen",
         action="store_true",
-        help="Konfiguration, Audio und eine Shelly-Messung pruefen",
+        help="Konfiguration, Audio, aktiviertes LCD und eine Shelly-Messung pruefen",
     )
     parser.add_argument(
         "--alarm-test",
         action="store_true",
         help="Nur den Alarmton wiedergeben; keine Shelly-Verbindung noetig",
+    )
+    parser.add_argument(
+        "--lcd-test",
+        action="store_true",
+        help="Nur einen Beispieltext auf dem LCD anzeigen",
     )
     parser.add_argument(
         "--log-level",
@@ -414,14 +512,58 @@ def main() -> int:
     )
     try:
         cfg = Konfiguration.laden(args.config)
+        lcd = None
+        if cfg.lcd_aktiviert:
+            try:
+                lcd = Lcd2004(cfg.lcd_i2c_bus, cfg.lcd_adresse())
+                lcd.schreibe_zeilen(
+                    (
+                        "Kuechenwaechter",
+                        "LCD bereit",
+                        f"I2C-Adresse: 0x{cfg.lcd_adresse():02X}",
+                        "Warte auf Messung",
+                    )
+                )
+                PROTOKOLL.info(
+                    "LCD bereit: Bus %d, Adresse 0x%02X",
+                    cfg.lcd_i2c_bus,
+                    cfg.lcd_adresse(),
+                )
+            except LcdFehler as fehler:
+                PROTOKOLL.error("LCD deaktiviert: %s", fehler)
+                lcd = None
+                if args.pruefen or args.lcd_test:
+                    return 1
+
+        if args.lcd_test:
+            if lcd is None:
+                PROTOKOLL.error("LCD-Test: lcd_aktiviert ist false.")
+                return 1
+            lcd.schreibe_zeilen(
+                anzeige_zeilen(
+                    123.4,
+                    cfg.schwellenwert_watt,
+                    35,
+                    cfg.alarm_nach_sekunden,
+                    False,
+                )
+            )
+            PROTOKOLL.info("LCD-Test erfolgreich.")
+            return 0
+
         audio = AudioAlarm(
             alarm_pfad(cfg),
             ende_pfad(cfg),
             cfg.audio_player,
+            cfg.audio_geraet,
         )
         audio.pruefen()
 
         if args.alarm_test:
+            if lcd is not None:
+                lcd.schreibe_zeilen(
+                    ("Kuechenwaechter", "Alarm-Test", "Dauer: 5 Sekunden", "")
+                )
             audio.daueralarm_starten()
             PROTOKOLL.info("Daueralarm-Test laeuft fuer 5 Sekunden.")
             time.sleep(5)
@@ -433,6 +575,14 @@ def main() -> int:
         shelly = Shelly(cfg.shelly_url, cfg.http_timeout_sekunden)
         if args.pruefen:
             leistung = shelly.lese_leistung()
+            if lcd is not None:
+                lcd.anzeigen(
+                    leistung,
+                    cfg.schwellenwert_watt,
+                    None,
+                    cfg.alarm_nach_sekunden,
+                    False,
+                )
             PROTOKOLL.info("Pruefung erfolgreich. Aktuelle Leistung: %.1f W", leistung)
             return 0
 
@@ -443,11 +593,11 @@ def main() -> int:
 
         signal.signal(signal.SIGTERM, stoppen)
         signal.signal(signal.SIGINT, stoppen)
-        ueberwachung(cfg, shelly, audio, stopp)
+        ueberwachung(cfg, shelly, audio, stopp, lcd)
         audio.daueralarm_stoppen()
         PROTOKOLL.info("Kuechenwaechter beendet.")
         return 0
-    except (Konfigurationsfehler, Messfehler, Audiofehler) as fehler:
+    except (Konfigurationsfehler, Messfehler, Audiofehler, LcdFehler) as fehler:
         PROTOKOLL.error("%s", fehler)
         return 1
 

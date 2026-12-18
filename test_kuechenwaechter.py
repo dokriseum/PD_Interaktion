@@ -15,7 +15,10 @@ from kuechenwaechter import (
     Konfigurationsfehler,
     Messfehler,
     Shelly,
+    ueberwachung,
 )
+from lcd import Lcd2004, anzeige_zeilen
+from kuechenwaechter import main as anwendung_main
 
 
 class AlarmLogikTest(unittest.TestCase):
@@ -96,6 +99,10 @@ class KonfigurationTest(unittest.TestCase):
         with self.assertRaises(Konfigurationsfehler):
             Konfiguration(shelly_url="192.168.33.1")
 
+    def test_lcd_adresse_muss_hexadezimal_sein(self):
+        with self.assertRaises(Konfigurationsfehler):
+            Konfiguration(lcd_i2c_adresse="unbekannt")
+
 
 class ShellyTest(unittest.TestCase):
     @staticmethod
@@ -143,8 +150,13 @@ class ShellyTest(unittest.TestCase):
 
 class AudioAlarmTest(unittest.TestCase):
     @staticmethod
-    def audio(player="auto"):
-        return AudioAlarm(Path("alarm.wav"), Path("alarm_ende.wav"), player=player)
+    def audio(player="auto", geraet=""):
+        return AudioAlarm(
+            Path("alarm.wav"),
+            Path("alarm_ende.wav"),
+            player=player,
+            geraet=geraet,
+        )
 
     def test_fehlender_player_wird_gemeldet(self):
         with patch("kuechenwaechter.shutil.which", return_value=None), patch(
@@ -158,6 +170,23 @@ class AudioAlarmTest(unittest.TestCase):
     def test_wiedergabe_startet_mpv(self, _which, popen):
         self.audio(player="mpv").abspielen()
         self.assertEqual(popen.call_count, 1)
+
+    @patch("kuechenwaechter.subprocess.Popen")
+    @patch("kuechenwaechter.shutil.which", return_value="/usr/bin/aplay")
+    def test_aplay_verwendet_klinken_geraet(self, _which, popen):
+        self.audio(
+            player="aplay",
+            geraet="plughw:CARD=Headphones,DEV=0",
+        ).abspielen()
+        self.assertEqual(
+            popen.call_args.args[0],
+            [
+                "/usr/bin/aplay",
+                "-D",
+                "plughw:CARD=Headphones,DEV=0",
+                "alarm.wav",
+            ],
+        )
 
     @patch("kuechenwaechter.subprocess.Popen")
     @patch("kuechenwaechter.shutil.which", return_value="/usr/bin/afplay")
@@ -190,6 +219,90 @@ class AudioAlarmTest(unittest.TestCase):
         alarm.daueralarm_stoppen()
         prozess.terminate.assert_called()
         self.assertFalse(alarm._daueraktiv)
+
+
+class LcdTest(unittest.TestCase):
+    def test_countdown_und_messwert_werden_angezeigt(self):
+        zeilen = anzeige_zeilen(123.4, 10, 35, 60, False)
+        self.assertEqual(zeilen[0], "Kuechenwaechter")
+        self.assertEqual(zeilen[1], "Leistung: 123.4 W")
+        self.assertEqual(zeilen[2], "Schwelle: 10.0 W")
+        self.assertEqual(zeilen[3], "Alarm in 25 s")
+
+    def test_alarm_und_messfehler_haben_eigene_anzeigen(self):
+        alarm = anzeige_zeilen(123.4, 10, 75, 60, True)
+        self.assertEqual(alarm[0], "!!! ALARM !!!")
+        self.assertIn("Alarm aktiv", alarm[3])
+        fehler = anzeige_zeilen(None, 10, None, 60, False, messfehler=True)
+        self.assertEqual(fehler[0], "MESSFEHLER")
+        self.assertEqual(fehler[1], "Shelly nicht lesbar")
+
+    @patch("lcd.time.sleep")
+    def test_lcd_schreibt_vier_zeilen_mit_je_20_zeichen(self, _sleep):
+        bus = Mock()
+        lcd = Lcd2004(1, 0x27, bus=bus)
+        bus.write_byte.reset_mock()
+        lcd.schreibe_zeilen(("A", "B", "C", "D"))
+        self.assertEqual(bus.write_byte.call_count, 336)
+        self.assertTrue(
+            all(
+                aufruf.args[0] == 0x27
+                for aufruf in bus.write_byte.call_args_list
+            )
+        )
+
+
+class LcdIntegrationTest(unittest.TestCase):
+    def test_lcd_laeuft_im_sekundentakt_und_alarm_startet_bei_null(self):
+        class Stopp:
+            def __init__(self):
+                self.wartezeiten = []
+
+            def is_set(self):
+                return len(self.wartezeiten) >= 5
+
+            def wait(self, intervall):
+                self.wartezeiten.append(intervall)
+
+        cfg = Konfiguration(alarm_nach_sekunden=2, abfrageintervall_sekunden=2)
+        shelly = Mock()
+        shelly.lese_leistung.side_effect = [50, 50, 0]
+        audio = Mock()
+        lcd = Mock()
+        stopp = Stopp()
+        with patch("kuechenwaechter.time.monotonic", side_effect=[0, 1, 2, 3, 4]):
+            ueberwachung(cfg, shelly, audio, stopp, lcd)
+
+        self.assertEqual(shelly.lese_leistung.call_count, 3)
+        self.assertEqual(lcd.anzeigen.call_count, 5)
+        self.assertEqual(stopp.wartezeiten, [1.0] * 5)
+        self.assertEqual(lcd.anzeigen.call_args_list[0].args[2:5], (0, 2, False))
+        self.assertEqual(lcd.anzeigen.call_args_list[1].args[2:5], (1, 2, False))
+        self.assertEqual(lcd.anzeigen.call_args_list[2].args[2:5], (0, 2, True))
+        self.assertEqual(lcd.anzeigen.call_args_list[3].args[2:5], (1, 2, True))
+        self.assertIsNone(lcd.anzeigen.call_args_list[4].args[2])
+        audio.daueralarm_starten.assert_called_once()
+        audio.daueralarm_stoppen.assert_called_once()
+
+    def test_lcd_test_benoetigt_keinen_audioplayer(self):
+        args = Mock(
+            log_level="ERROR",
+            config=Path("config.json"),
+            lcd_test=True,
+            pruefen=False,
+            alarm_test=False,
+        )
+        cfg = Konfiguration(lcd_aktiviert=True)
+        with (
+            patch("kuechenwaechter.argumente", return_value=args),
+            patch("kuechenwaechter.Konfiguration.laden", return_value=cfg),
+            patch("kuechenwaechter.Lcd2004") as lcd_klasse,
+            patch("kuechenwaechter.AudioAlarm") as audio_klasse,
+        ):
+            ergebnis = anwendung_main()
+        self.assertEqual(ergebnis, 0)
+        self.assertEqual(lcd_klasse.return_value.schreibe_zeilen.call_count, 2)
+        audio_klasse.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -11,11 +11,12 @@ ZIELVERZEICHNIS="${HOME}/kuechenwaechter"
 DIENSTVERZEICHNIS="${HOME}/.config/systemd/user"
 
 sudo apt update
-sudo apt install --yes python3 mpv curl
+sudo apt install --yes python3 mpv alsa-utils curl i2c-tools python3-smbus
 
 if [[ "${QUELLVERZEICHNIS}" != "${ZIELVERZEICHNIS}" ]]; then
   mkdir -p "${ZIELVERZEICHNIS}"
   install -m 0755 "${QUELLVERZEICHNIS}/kuechenwaechter.py" "${ZIELVERZEICHNIS}/kuechenwaechter.py"
+  install -m 0644 "${QUELLVERZEICHNIS}/lcd.py" "${ZIELVERZEICHNIS}/lcd.py"
   install -m 0755 "${QUELLVERZEICHNIS}/alarm.py" "${ZIELVERZEICHNIS}/alarm.py"
   install -m 0644 "${QUELLVERZEICHNIS}/alarm.wav" "${ZIELVERZEICHNIS}/alarm.wav"
   install -m 0644 "${QUELLVERZEICHNIS}/alarm_ende.wav" "${ZIELVERZEICHNIS}/alarm_ende.wav"
