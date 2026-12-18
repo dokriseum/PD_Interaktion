@@ -1,0 +1,7 @@
+{
+  "aktiviert": false,
+  "bot_token": "HIER_BOT_TOKEN_EINTRAGEN",
+  "erlaubte_benutzer_ids": [],
+  "max_audio_bytes": 10485760,
+  "max_audio_sekunden": 300
+}

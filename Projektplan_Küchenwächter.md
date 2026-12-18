@@ -38,7 +38,7 @@ Die konkreten Werte sind nur Beispiele und müssen mit dem tatsächlichen Gerät
 
 ### Bewusst nicht enthalten
 
-- Keine Fernsteuerung oder Benachrichtigung über das Internet
+- Keine Fernsteuerung oder Benachrichtigung über das Internet im ursprünglichen Basisbetrieb; inzwischen ist ein optionaler, benutzerbeschränkter Telegram-Bot als Erweiterung vorhanden
 - Keine automatische Abschaltung des Haushaltsgeräts
 - Keine Erkennung der konkreten Geräteart aus einem Stromprofil
 - Keine gleichzeitige Überwachung mehrerer Shellys in der ersten Ausbaustufe

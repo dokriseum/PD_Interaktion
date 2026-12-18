@@ -7,6 +7,7 @@ Lokale Python-Anwendung für einen Shelly Plug S. Nach einer einstellbaren Verz�
 - Netzwerkfehler werden protokolliert und nicht als Gerätelaufzeit gewertet.
 - Autostart über einen systemd-Benutzerdienst.
 - Optionales LCD 20x4 mit PCF8574-I²C-Adapter für Leistung, Schwellenwert und Alarmstatus.
+- Optionaler Telegram-Bot für Status, Alarm- und Shelly-Steuerung sowie WAV-Wiedergabe mit Loop.
 
 ## Dateien
 
@@ -14,10 +15,13 @@ Lokale Python-Anwendung für einen Shelly Plug S. Nach einer einstellbaren Verz�
 |---|---|
 | `kuechenwaechter.py` | Anwendung und Kommandozeilen-Prüfungen |
 | `lcd.py` | Ansteuerung und Textdarstellung für das optionale LCD 20x4 |
+| `telegram_bot.py` | Telegram-API, Zugriffskontrolle, Befehle und WAV-Upload |
+| `telegram.example.json` | Deaktivierte Beispielkonfiguration für den Telegram-Bot |
 | `config.json` | Shelly-Adresse, Schwellenwert, Zeiten und LCD-Einstellungen |
 | `alarm.wav` | Mitgelieferter Daueralarm |
 | `alarm_ende.wav` | Einmaliger Endton nach Unterschreiten des Schwellenwerts |
 | `test_kuechenwaechter.py` | Automatisierte Tests ohne reale Hardware |
+| `test_telegram.py` | Telegram- und Fernsteuerungstests mit simulierten Schnittstellen |
 | `install.sh` | Installation und Autostart auf Raspberry Pi OS |
 | `systemd/kuechenwaechter.service` | Benutzerdienst für den Autostart |
 
@@ -190,6 +194,56 @@ Alarm in 25 s
 
 Das LCD aktualisiert Countdown und Alarmdauer jede Sekunde; die Shelly-Messwerte werden weiterhin im konfigurierten `abfrageintervall_sekunden` gelesen. Während eines Alarms erscheinen Alarmstatus und die seit dem tatsächlichen Alarmstart vergangene Zeit, beginnend bei `0 s`. Bei einem Messfehler zeigt das Display eine Netzwerk- beziehungsweise Shelly-Fehlermeldung. Ein LCD-Fehler wird protokolliert; die Leistungsüberwachung und der Alarm laufen im Normalbetrieb weiter.
 
+### Optionaler Telegram-Bot
+
+Für Telegram benötigt der Raspberry Pi Internet. Die lokale Messung, LCD-Anzeige und Alarmausgabe laufen bei einem Internetausfall weiter. Telegram-Nachrichten und hochgeladene Audiodateien werden über die Telegram-Server übertragen.
+
+1. Bei `@BotFather` in Telegram mit `/newbot` einen Bot anlegen und das Token kopieren.
+2. Im Projektverzeichnis eine geschützte Konfiguration anlegen:
+
+   ```bash
+   cd "$HOME/kuechenwaechter"
+   cp -n telegram.example.json telegram.json
+   chmod 600 telegram.json
+   nano telegram.json
+   ```
+
+3. `aktiviert` auf `true` setzen und das Token eintragen. Die Benutzerliste kann für den ersten Start leer bleiben:
+
+   ```json
+   {
+     "aktiviert": true,
+     "bot_token": "BOT_TOKEN",
+     "erlaubte_benutzer_ids": [],
+     "max_audio_bytes": 10485760,
+     "max_audio_sekunden": 300
+   }
+   ```
+
+4. Den Küchenwächter starten und dem eigenen Bot `/start` schreiben. Da noch keine Benutzer-ID freigegeben ist, antwortet er nur mit der eigenen numerischen Benutzer-ID.
+5. Diese ID bei `erlaubte_benutzer_ids` eintragen, beispielsweise `[123456789]`, und den Küchenwächter beziehungsweise seinen Dienst neu starten. Weitere IDs können durch Kommas getrennt ergänzt werden. Nicht freigegebene Benutzer können keine Befehle ausführen oder Dateien hochladen.
+
+Befehle:
+
+| Befehl | Funktion |
+|---|---|
+| `/status` | Leistung, Shelly-Ausgang, Überwachung, Alarm, Loop und Audiodatei |
+| `/alarm_an` | Überwachung einschalten |
+| `/alarm_aus` | Überwachung und Wiedergabe ausschalten |
+| `/alarm_stop` | Aktuellen Alarm beenden; bei hoher Leistung beginnt ein neuer Vorlauf |
+| `/strom_an` | Shelly-Ausgang einschalten |
+| `/strom_aus` | Hinweis auf die erforderliche Bestätigung anzeigen |
+| `/strom_aus_bestaetigen` | Shelly-Ausgang wirklich ausschalten |
+| `/abspielen` | Zuletzt hochgeladene WAV-Datei abspielen |
+| `/loop_an` | Loop für die nächste Wiedergabe aktivieren |
+| `/loop_aus` | Loop für die nächste Wiedergabe deaktivieren |
+| `/wiedergabe_stop` | Hochgeladene Wiedergabe beenden |
+| `/hilfe` | Befehlsübersicht |
+
+Eine Audiodatei als Dokument an den Bot senden. Akzeptiert werden unkomprimierte PCM-WAV-Dateien mit einer oder zwei Kanälen, standardmäßig bis 10 MiB und 300 Sekunden. Eine neue Datei ersetzt die vorherige erst nach erfolgreicher Prüfung. MP3, OGG und Telegram-Sprachnachrichten werden von der aktuellen `aplay`-Ausgabe nicht unterstützt.
+
+`telegram.json` und das Verzeichnis `audio_uploads/` sind in `.gitignore` eingetragen. Das Bot-Token gehört nicht in Git oder in Nachrichten an andere Personen.
+
 ## 5. Einzeln prüfen
 
 Audioausgabe ohne Shelly testen:
@@ -237,9 +291,9 @@ systemctl --user disable kuechenwaechter.service
 ## 7. Tests
 
 ```bash
-python3 -m unittest -v test_kuechenwaechter.py
+python3 -m unittest -v test_kuechenwaechter.py test_telegram.py
 ```
 
-Die Tests benötigen weder einen Shelly noch `mpv` oder ein LCD. Sie prüfen die Alarm- und Resetlogik, Messfehler, Konfiguration, beide Shelly-API-Formen, den Start der Audiowiedergabe sowie LCD-Texte und I²C-Ausgaben mit einem simulierten Bus.
+Die Tests benötigen weder einen Shelly noch `mpv`, ein LCD oder einen Telegram-Zugang. Sie prüfen die Alarm- und Resetlogik, Messfehler, Konfiguration, beide Shelly-API-Formen, die Audio- und Shelly-Steuerung, LCD-Ausgaben mit simuliertem Bus sowie Telegram-Befehle, Zugriffskontrolle und WAV-Uploads.
 
 Für einen schnellen Praxistest kann `alarm_nach_sekunden` vorübergehend auf `10` gesetzt werden. Danach den kalibrierten Wert wieder eintragen und den Dienst neu starten.

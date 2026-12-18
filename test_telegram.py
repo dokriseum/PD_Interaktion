@@ -1,0 +1,175 @@
+import io
+import queue
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+from kuechenwaechter import (
+    AlarmLogik,
+    Konfiguration,
+    telegram_befehle_verarbeiten,
+)
+from telegram_bot import (
+    Betriebsstatus,
+    BotBefehl,
+    TelegramBot,
+    TelegramFehler,
+    TelegramKonfiguration,
+)
+
+
+class TelegramKonfigurationTest(unittest.TestCase):
+    def test_fehlende_datei_deaktiviert_bot(self):
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            cfg = TelegramKonfiguration.laden(Path(verzeichnis) / "fehlt.json")
+        self.assertFalse(cfg.aktiviert)
+
+    def test_aktivierter_bot_benoetigt_token(self):
+        with self.assertRaises(TelegramFehler):
+            TelegramKonfiguration(aktiviert=True)
+
+    def test_ungueltige_benutzerliste_wird_abgelehnt(self):
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            pfad = Path(verzeichnis) / "telegram.json"
+            pfad.write_text('{"erlaubte_benutzer_ids": 42}', encoding="utf-8")
+            with self.assertRaises(TelegramFehler):
+                TelegramKonfiguration.laden(pfad)
+
+
+class TelegramBotTest(unittest.TestCase):
+    def setUp(self):
+        self.verzeichnis = tempfile.TemporaryDirectory()
+        self.befehle = queue.Queue()
+        self.status = Betriebsstatus()
+        self.bot = TelegramBot(
+            TelegramKonfiguration(
+                aktiviert=True,
+                bot_token="123:abc",
+                erlaubte_benutzer_ids=(42,),
+            ),
+            self.befehle,
+            self.status,
+            Path(self.verzeichnis.name),
+            oeffner=Mock(),
+        )
+        self.bot.senden = Mock()
+
+    def tearDown(self):
+        self.verzeichnis.cleanup()
+
+    @staticmethod
+    def update(text=None, benutzer_id=42, dokument=None):
+        nachricht = {
+            "from": {"id": benutzer_id},
+            "chat": {"id": 99},
+        }
+        if text is not None:
+            nachricht["text"] = text
+        if dokument is not None:
+            nachricht["document"] = dokument
+        return {"update_id": 1, "message": nachricht}
+
+    def test_unbekannter_benutzer_darf_nichts_ausfuehren(self):
+        self.bot._verarbeite_update(self.update("/strom_an", benutzer_id=7))
+        self.assertTrue(self.befehle.empty())
+        self.assertIn("Benutzer-ID: 7", self.bot.senden.call_args.args[1])
+
+    def test_alarm_befehl_wird_in_warteschlange_gelegt(self):
+        self.bot._verarbeite_update(self.update("/alarm_an@mein_bot"))
+        befehl = self.befehle.get_nowait()
+        self.assertEqual(befehl, BotBefehl("alarm_an", 99, 42))
+
+    def test_strom_aus_benoetigt_bestaetigung(self):
+        self.bot._verarbeite_update(self.update("/strom_aus"))
+        self.assertTrue(self.befehle.empty())
+        self.assertIn("bestaetigen", self.bot.senden.call_args.args[1])
+        self.bot._verarbeite_update(self.update("/strom_aus_bestaetigen"))
+        self.assertEqual(self.befehle.get_nowait().aktion, "strom_aus")
+
+    def test_status_enthaelt_leistung_und_ausgang(self):
+        self.status.aktualisieren(leistung=12.5, shelly_ausgang=True)
+        self.bot._verarbeite_update(self.update("/status"))
+        text = self.bot.senden.call_args.args[1]
+        self.assertIn("12.5 W", text)
+        self.assertIn("Shelly-Ausgang: an", text)
+
+    def test_nicht_wav_wird_abgelehnt(self):
+        self.bot._verarbeite_update(
+            self.update(dokument={"file_id": "x", "file_name": "ton.mp3"})
+        )
+        self.assertIn("WAV", self.bot.senden.call_args.args[1])
+        self.bot._oeffner.assert_not_called()
+
+    def test_gueltige_wav_wird_gespeichert(self):
+        wav = Path("alarm.wav").read_bytes()
+        self.bot._api = Mock(return_value={"file_path": "dateien/ton.wav"})
+        self.bot._oeffner = Mock(return_value=io.BytesIO(wav))
+        self.bot._verarbeite_update(
+            self.update(
+                dokument={"file_id": "x", "file_name": "ton.wav", "file_size": len(wav)}
+            )
+        )
+        self.assertEqual(self.bot.audio_datei.read_bytes(), wav)
+        self.assertTrue(self.status.snapshot()["audio_vorhanden"])
+
+    def test_ungueltiger_upload_erhaelt_vorherige_datei(self):
+        self.bot.audio_datei.write_bytes(Path("alarm.wav").read_bytes())
+        self.bot._api = Mock(return_value={"file_path": "dateien/kaputt.wav"})
+        self.bot._oeffner = Mock(return_value=io.BytesIO(b"keine wav"))
+        self.bot._verarbeite_update(
+            self.update(dokument={"file_id": "x", "file_name": "kaputt.wav"})
+        )
+        self.assertEqual(
+            self.bot.audio_datei.read_bytes(), Path("alarm.wav").read_bytes()
+        )
+        self.assertFalse(self.bot.audio_datei.with_suffix(".tmp").exists())
+
+
+class TelegramSteuerungTest(unittest.TestCase):
+    def setUp(self):
+        self.telegram = Mock()
+        self.telegram.befehle = queue.Queue()
+        self.status = Betriebsstatus()
+        self.shelly = Mock()
+        self.audio = Mock()
+        self.logik = AlarmLogik(Konfiguration())
+
+    def verarbeiten(self, aktion):
+        self.telegram.befehle.put(BotBefehl(aktion, 99, 42))
+        telegram_befehle_verarbeiten(
+            self.telegram,
+            self.status,
+            self.shelly,
+            self.audio,
+            self.logik,
+        )
+
+    def test_strom_schalten_und_alarm_deaktivieren(self):
+        self.verarbeiten("strom_an")
+        self.shelly.schalten.assert_called_with(True)
+        self.assertTrue(self.status.snapshot()["shelly_ausgang"])
+        self.verarbeiten("alarm_aus")
+        self.audio.wiedergabe_stoppen.assert_called()
+        self.assertFalse(self.status.snapshot()["ueberwachung_aktiv"])
+
+    def test_loop_spielt_hochgeladene_datei(self):
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            self.telegram.audio_datei = Path(verzeichnis) / "letzte.wav"
+            self.telegram.audio_datei.write_bytes(b"wav")
+            self.status.aktualisieren(loop_aktiv=True)
+            self.verarbeiten("abspielen")
+            self.audio.daueralarm_starten.assert_called_with(
+                self.telegram.audio_datei
+            )
+
+    def test_einzelwiedergabe_ohne_loop(self):
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            self.telegram.audio_datei = Path(verzeichnis) / "letzte.wav"
+            self.telegram.audio_datei.write_bytes(b"wav")
+            self.verarbeiten("abspielen")
+            self.audio.abspielen.assert_called_with(self.telegram.audio_datei)
+
+
+if __name__ == "__main__":
+    unittest.main()

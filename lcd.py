@@ -23,6 +23,7 @@ def anzeige_zeilen(
     alarm_nach_sekunden: float,
     alarm_aktiv: bool,
     messfehler: bool = False,
+    ueberwachung_aktiv: bool = True,
 ) -> tuple:
     if messfehler:
         return (
@@ -30,6 +31,14 @@ def anzeige_zeilen(
             "Shelly nicht lesbar",
             "WLAN und IP pruefen",
             "Alarm laeuft" if alarm_aktiv else "Vorlauf zurueckgesetzt",
+        )
+
+    if not ueberwachung_aktiv:
+        return (
+            "Kuechenwaechter",
+            f"Leistung: {leistung_watt:.1f} W" if leistung_watt is not None else "Leistung: -- W",
+            f"Schwelle: {schwellenwert_watt:.1f} W",
+            "Ueberwachung AUS",
         )
 
     if alarm_aktiv:
@@ -116,6 +125,7 @@ class Lcd2004:
         alarm_nach_sekunden: float,
         alarm_aktiv: bool,
         messfehler: bool = False,
+        ueberwachung_aktiv: bool = True,
     ) -> None:
         self.schreibe_zeilen(
             anzeige_zeilen(
@@ -125,5 +135,6 @@ class Lcd2004:
                 alarm_nach_sekunden,
                 alarm_aktiv,
                 messfehler,
+                ueberwachung_aktiv,
             )
         )

@@ -17,10 +17,13 @@ if [[ "${QUELLVERZEICHNIS}" != "${ZIELVERZEICHNIS}" ]]; then
   mkdir -p "${ZIELVERZEICHNIS}"
   install -m 0755 "${QUELLVERZEICHNIS}/kuechenwaechter.py" "${ZIELVERZEICHNIS}/kuechenwaechter.py"
   install -m 0644 "${QUELLVERZEICHNIS}/lcd.py" "${ZIELVERZEICHNIS}/lcd.py"
+  install -m 0644 "${QUELLVERZEICHNIS}/telegram_bot.py" "${ZIELVERZEICHNIS}/telegram_bot.py"
+  install -m 0644 "${QUELLVERZEICHNIS}/telegram.example.json" "${ZIELVERZEICHNIS}/telegram.example.json"
   install -m 0755 "${QUELLVERZEICHNIS}/alarm.py" "${ZIELVERZEICHNIS}/alarm.py"
   install -m 0644 "${QUELLVERZEICHNIS}/alarm.wav" "${ZIELVERZEICHNIS}/alarm.wav"
   install -m 0644 "${QUELLVERZEICHNIS}/alarm_ende.wav" "${ZIELVERZEICHNIS}/alarm_ende.wav"
   install -m 0644 "${QUELLVERZEICHNIS}/test_kuechenwaechter.py" "${ZIELVERZEICHNIS}/test_kuechenwaechter.py"
+  install -m 0644 "${QUELLVERZEICHNIS}/test_telegram.py" "${ZIELVERZEICHNIS}/test_telegram.py"
 fi
 
 if [[ ! -f "${ZIELVERZEICHNIS}/config.json" ]]; then
@@ -28,6 +31,11 @@ if [[ ! -f "${ZIELVERZEICHNIS}/config.json" ]]; then
   echo "Konfiguration angelegt: ${ZIELVERZEICHNIS}/config.json"
 else
   echo "Vorhandene Konfiguration bleibt unveraendert."
+fi
+
+if [[ ! -f "${ZIELVERZEICHNIS}/telegram.json" ]]; then
+  install -m 0600 "${QUELLVERZEICHNIS}/telegram.example.json" "${ZIELVERZEICHNIS}/telegram.json"
+  echo "Deaktivierte Telegram-Konfiguration angelegt: ${ZIELVERZEICHNIS}/telegram.json"
 fi
 
 mkdir -p "${DIENSTVERZEICHNIS}"

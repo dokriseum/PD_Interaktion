@@ -131,6 +131,19 @@ class ShellyTest(unittest.TestCase):
         self.assertEqual(shelly.lese_leistung(), 88.0)
         self.assertEqual(shelly.api_generation, "gen2_3")
 
+    def test_gen2_schalten_verwendet_switch_set(self):
+        oeffner = Mock(
+            side_effect=lambda *args, **kwargs: self.antwort({"was_on": False})
+        )
+        shelly = Shelly("http://shelly", oeffner=oeffner)
+        shelly.api_generation = "gen2_3"
+        shelly.schalten(True)
+        self.assertIn(
+            "/rpc/Switch.Set?id=0&on=true",
+            oeffner.call_args.args[0].full_url,
+        )
+        self.assertTrue(shelly.letzter_ausgang)
+
     def test_ungueltiger_leistungswert_wird_abgelehnt(self):
         oeffner = Mock(
             side_effect=lambda *args, **kwargs: self.antwort(
@@ -236,6 +249,17 @@ class LcdTest(unittest.TestCase):
         fehler = anzeige_zeilen(None, 10, None, 60, False, messfehler=True)
         self.assertEqual(fehler[0], "MESSFEHLER")
         self.assertEqual(fehler[1], "Shelly nicht lesbar")
+
+    def test_deaktivierte_ueberwachung_wird_angezeigt(self):
+        zeilen = anzeige_zeilen(
+            0,
+            10,
+            None,
+            60,
+            False,
+            ueberwachung_aktiv=False,
+        )
+        self.assertEqual(zeilen[3], "Ueberwachung AUS")
 
     @patch("lcd.time.sleep")
     def test_lcd_schreibt_vier_zeilen_mit_je_20_zeichen(self, _sleep):

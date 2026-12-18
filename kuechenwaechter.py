@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import math
+import queue
 import shutil
 import signal
 import subprocess
@@ -20,6 +21,12 @@ from urllib.error import URLError
 from urllib.parse import urlparse
 
 from lcd import Lcd2004, LcdFehler, anzeige_zeilen
+from telegram_bot import (
+    Betriebsstatus,
+    TelegramBot,
+    TelegramFehler,
+    TelegramKonfiguration,
+)
 
 
 BASISVERZEICHNIS = Path(__file__).resolve().parent
@@ -144,6 +151,7 @@ class Shelly:
         self.basis_url = basis_url.rstrip("/")
         self.timeout = timeout
         self.api_generation: Optional[str] = None
+        self.letzter_ausgang: Optional[bool] = None
         self._oeffner = oeffner or urllib.request.urlopen
 
     def _json_lesen(self, pfad: str) -> Dict[str, Any]:
@@ -178,6 +186,12 @@ class Shelly:
             wert = daten["meters"][0]["power"]
         except (KeyError, IndexError, TypeError) as fehler:
             raise Messfehler("Gen1-Antwort enthaelt meters[0].power nicht.") from fehler
+        try:
+            ausgang = daten["relays"][0]["ison"]
+            if isinstance(ausgang, bool):
+                self.letzter_ausgang = ausgang
+        except (KeyError, IndexError, TypeError):
+            pass
         return self._watt(wert)
 
     def _lese_gen2_3(self) -> float:
@@ -186,6 +200,8 @@ class Shelly:
             wert = daten["apower"]
         except KeyError as fehler:
             raise Messfehler("Gen2/Gen3-Antwort enthaelt apower nicht.") from fehler
+        if isinstance(daten.get("output"), bool):
+            self.letzter_ausgang = daten["output"]
         return self._watt(wert)
 
     def lese_leistung(self) -> float:
@@ -211,6 +227,18 @@ class Shelly:
                     f"Weder Gen1 noch Gen2/Gen3 lesbar ({gen1_fehler}; {gen2_fehler})"
                 ) from gen2_fehler
 
+    def schalten(self, einschalten: bool) -> None:
+        if self.api_generation is None:
+            self.lese_leistung()
+        if self.api_generation == "gen1":
+            zustand = "on" if einschalten else "off"
+            self._json_lesen(f"/relay/0?turn={zustand}")
+        else:
+            zustand = "true" if einschalten else "false"
+            self._json_lesen(f"/rpc/Switch.Set?id=0&on={zustand}")
+        self.letzter_ausgang = einschalten
+        PROTOKOLL.info("Shelly-Ausgang per Befehl: %s", "an" if einschalten else "aus")
+
 
 class AlarmEreignis(Enum):
     STARTEN = "starten"
@@ -228,6 +256,11 @@ class AlarmLogik:
         # Vor dem Alarm zaehlt unbeobachtete Zeit nicht als Laufzeit.
         # Ein bereits laufender Alarm bleibt aktiv, bis ein tiefer Messwert kommt.
         self.ueber_schwelle_seit = None
+
+    def zuruecksetzen(self) -> None:
+        self.ueber_schwelle_seit = None
+        self.alarm_gestartet_um = None
+        self.alarm_aktiv = False
 
     def aktualisieren(
         self, leistung_watt: float, jetzt: float
@@ -268,8 +301,10 @@ class AudioAlarm:
         self.geraet = geraet
         self._sperre = threading.Lock()
         self._daueraktiv = False
+        self._dauerdatei = self.datei
         self._prozess = None
         self._thread = None
+        self._einmal_prozesse = set()
 
     def _befehl(self, datei: Path) -> list:
         player = self.player
@@ -311,16 +346,21 @@ class AudioAlarm:
         except OSError as fehler:
             raise Audiofehler(f"Audiowiedergabe konnte nicht starten: {fehler}") from fehler
 
-    def abspielen(self) -> None:
-        self._starte(self.datei, self._befehl(self.datei))
+    def abspielen(self, datei: Optional[Path] = None):
+        datei = datei or self.datei
+        prozess = self._starte(datei, self._befehl(datei))
+        with self._sperre:
+            self._einmal_prozesse.add(prozess)
+        return prozess
 
     def ende_abspielen(self) -> None:
         self._starte(self.ende_datei, self._befehl(self.ende_datei))
 
-    def daueralarm_starten(self) -> None:
+    def daueralarm_starten(self, datei: Optional[Path] = None) -> None:
         with self._sperre:
             if self._daueraktiv:
                 return
+            self._dauerdatei = datei or self.datei
             self._daueraktiv = True
             self._thread = threading.Thread(
                 target=self._dauerschleife,
@@ -335,7 +375,9 @@ class AudioAlarm:
                 if not self._daueraktiv:
                     break
                 try:
-                    self._prozess = self._starte(self.datei, self._befehl(self.datei))
+                    self._prozess = self._starte(
+                        self._dauerdatei, self._befehl(self._dauerdatei)
+                    )
                 except Audiofehler as fehler:
                     PROTOKOLL.error("%s", fehler)
                     self._prozess = None
@@ -379,6 +421,22 @@ class AudioAlarm:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=3)
 
+    def wiedergabe_stoppen(self) -> None:
+        self.daueralarm_stoppen()
+        with self._sperre:
+            prozesse = list(self._einmal_prozesse)
+            self._einmal_prozesse.clear()
+        for prozess in prozesse:
+            if prozess.poll() is None:
+                try:
+                    prozess.terminate()
+                    prozess.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        prozess.kill()
+                    except OSError:
+                        pass
+
 
 def alarm_pfad(cfg: Konfiguration) -> Path:
     pfad = Path(cfg.alarm_datei).expanduser()
@@ -390,6 +448,74 @@ def ende_pfad(cfg: Konfiguration) -> Path:
     return pfad if pfad.is_absolute() else BASISVERZEICHNIS / pfad
 
 
+def telegram_befehle_verarbeiten(
+    telegram: TelegramBot,
+    status: Betriebsstatus,
+    shelly: Shelly,
+    audio: AudioAlarm,
+    logik: AlarmLogik,
+) -> None:
+    while True:
+        try:
+            befehl = telegram.befehle.get_nowait()
+        except queue.Empty:
+            return
+        PROTOKOLL.info(
+            "Telegram-Befehl %s von Benutzer %d",
+            befehl.aktion,
+            befehl.benutzer_id,
+        )
+        try:
+            if befehl.aktion == "alarm_an":
+                logik.zuruecksetzen()
+                status.aktualisieren(ueberwachung_aktiv=True, alarm_aktiv=False)
+                antwort = "Ueberwachung eingeschaltet."
+            elif befehl.aktion == "alarm_aus":
+                logik.zuruecksetzen()
+                audio.wiedergabe_stoppen()
+                status.aktualisieren(ueberwachung_aktiv=False, alarm_aktiv=False)
+                antwort = "Ueberwachung und Wiedergabe ausgeschaltet."
+            elif befehl.aktion == "alarm_stop":
+                logik.zuruecksetzen()
+                audio.wiedergabe_stoppen()
+                status.aktualisieren(alarm_aktiv=False)
+                antwort = "Alarm beendet. Bei weiterhin hoher Leistung startet der Vorlauf erneut."
+            elif befehl.aktion in ("strom_an", "strom_aus"):
+                einschalten = befehl.aktion == "strom_an"
+                shelly.schalten(einschalten)
+                status.aktualisieren(shelly_ausgang=einschalten)
+                antwort = f"Shelly-Ausgang {'eingeschaltet' if einschalten else 'ausgeschaltet'}."
+            elif befehl.aktion in ("loop_an", "loop_aus"):
+                loop = befehl.aktion == "loop_an"
+                status.aktualisieren(loop_aktiv=loop)
+                antwort = f"Loop {'eingeschaltet' if loop else 'ausgeschaltet'}; gilt bei der naechsten Wiedergabe."
+            elif befehl.aktion == "abspielen":
+                if logik.alarm_aktiv:
+                    antwort = "Waehrend eines Alarms ist keine andere Wiedergabe moeglich."
+                elif not telegram.audio_datei.is_file():
+                    antwort = "Noch keine WAV-Datei hochgeladen."
+                else:
+                    audio.wiedergabe_stoppen()
+                    if status.snapshot()["loop_aktiv"]:
+                        audio.daueralarm_starten(telegram.audio_datei)
+                        antwort = "Wiedergabe mit Loop gestartet."
+                    else:
+                        audio.abspielen(telegram.audio_datei)
+                        antwort = "Wiedergabe gestartet."
+            elif befehl.aktion == "wiedergabe_stop":
+                if logik.alarm_aktiv:
+                    antwort = "Zum Stoppen des Alarms /alarm_stop verwenden."
+                else:
+                    audio.wiedergabe_stoppen()
+                    antwort = "Wiedergabe beendet."
+            else:
+                antwort = "Unbekannter Befehl."
+        except (Messfehler, Audiofehler) as fehler:
+            antwort = f"Befehl fehlgeschlagen: {fehler}"
+        status.aktualisieren(alarm_aktiv=logik.alarm_aktiv)
+        telegram.senden(befehl.chat_id, antwort)
+
+
 def lcd_aktualisieren(
     lcd: Optional[Lcd2004],
     cfg: Konfiguration,
@@ -397,6 +523,7 @@ def lcd_aktualisieren(
     leistung: Optional[float],
     jetzt: float,
     messfehler: bool = False,
+    ueberwachung_aktiv: bool = True,
 ) -> None:
     if lcd is None:
         return
@@ -416,6 +543,7 @@ def lcd_aktualisieren(
             cfg.alarm_nach_sekunden,
             logik.alarm_aktiv,
             messfehler,
+            ueberwachung_aktiv,
         )
     except LcdFehler as fehler:
         PROTOKOLL.error("LCD: %s", fehler)
@@ -427,8 +555,11 @@ def ueberwachung(
     audio: AudioAlarm,
     stopp: threading.Event,
     lcd: Optional[Lcd2004] = None,
+    telegram: Optional[TelegramBot] = None,
+    status: Optional[Betriebsstatus] = None,
 ) -> None:
     logik = AlarmLogik(cfg)
+    status = status or Betriebsstatus()
     naechste_messung = None
     letzte_leistung = None
     messfehler = False
@@ -436,18 +567,26 @@ def ueberwachung(
 
     while not stopp.is_set():
         jetzt = time.monotonic()
+        if telegram is not None:
+            telegram_befehle_verarbeiten(telegram, status, shelly, audio, logik)
+        ueberwachung_aktiv = status.snapshot()["ueberwachung_aktiv"]
         if naechste_messung is None or jetzt >= naechste_messung:
             try:
                 leistung = shelly.lese_leistung()
                 PROTOKOLL.info("Leistung: %.1f W", leistung)
                 letzte_leistung = leistung
                 messfehler = False
-                ereignis = logik.aktualisieren(leistung, jetzt)
+                ereignis = (
+                    logik.aktualisieren(leistung, jetzt)
+                    if ueberwachung_aktiv
+                    else None
+                )
                 if ereignis == AlarmEreignis.STARTEN:
                     PROTOKOLL.warning(
                         "Daueralarm gestartet: Schwellenwert seit %g Sekunden erreicht.",
                         cfg.alarm_nach_sekunden,
                     )
+                    audio.wiedergabe_stoppen()
                     audio.daueralarm_starten()
                 elif ereignis == AlarmEreignis.STOPPEN:
                     PROTOKOLL.warning(
@@ -458,17 +597,30 @@ def ueberwachung(
                         audio.ende_abspielen()
                     except Audiofehler as fehler:
                         PROTOKOLL.error("%s", fehler)
+                status.aktualisieren(
+                    leistung=leistung,
+                    shelly_ausgang=shelly.letzter_ausgang,
+                    messfehler=None,
+                    alarm_aktiv=logik.alarm_aktiv,
+                )
             except Messfehler as fehler:
                 logik.bei_messfehler()
                 messfehler = True
+                status.aktualisieren(messfehler=str(fehler))
                 PROTOKOLL.error("Messfehler: %s", fehler)
             naechste_messung = jetzt + cfg.abfrageintervall_sekunden
 
         lcd_aktualisieren(
-            lcd, cfg, logik, letzte_leistung, jetzt, messfehler=messfehler
+            lcd,
+            cfg,
+            logik,
+            letzte_leistung,
+            jetzt,
+            messfehler=messfehler,
+            ueberwachung_aktiv=ueberwachung_aktiv,
         )
         wartezeit = cfg.abfrageintervall_sekunden
-        if lcd is not None:
+        if lcd is not None or telegram is not None:
             wartezeit = min(1.0, wartezeit)
         stopp.wait(wartezeit)
 
@@ -593,8 +745,35 @@ def main() -> int:
 
         signal.signal(signal.SIGTERM, stoppen)
         signal.signal(signal.SIGINT, stoppen)
-        ueberwachung(cfg, shelly, audio, stopp, lcd)
-        audio.daueralarm_stoppen()
+
+        status = Betriebsstatus()
+        telegram = None
+        try:
+            telegram_cfg = TelegramKonfiguration.laden(
+                BASISVERZEICHNIS / "telegram.json"
+            )
+            if telegram_cfg.aktiviert:
+                telegram = TelegramBot(
+                    telegram_cfg,
+                    queue.Queue(),
+                    status,
+                    BASISVERZEICHNIS / "audio_uploads",
+                )
+                telegram.starten()
+                PROTOKOLL.info(
+                    "Telegram-Bot gestartet; %d freigegebene Benutzer.",
+                    len(telegram_cfg.erlaubte_benutzer_ids),
+                )
+        except TelegramFehler as fehler:
+            PROTOKOLL.error("Telegram deaktiviert: %s", fehler)
+            telegram = None
+
+        try:
+            ueberwachung(cfg, shelly, audio, stopp, lcd, telegram, status)
+        finally:
+            if telegram is not None:
+                telegram.stoppen()
+            audio.wiedergabe_stoppen()
         PROTOKOLL.info("Kuechenwaechter beendet.")
         return 0
     except (Konfigurationsfehler, Messfehler, Audiofehler, LcdFehler) as fehler:
