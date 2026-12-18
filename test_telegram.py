@@ -88,6 +88,48 @@ class TelegramBotTest(unittest.TestCase):
         self.bot._verarbeite_update(self.update("/alarmton_zufall"))
         self.assertEqual(self.befehle.get_nowait().aktion, "alarmton_zufall")
 
+    def test_knopf_beschriftung_loest_befehl_aus(self):
+        self.bot._verarbeite_update(self.update("🔔 Alarm an"))
+        self.assertEqual(self.befehle.get_nowait().aktion, "alarm_an")
+        self.bot._verarbeite_update(self.update("🔁 Ton: Rotation"))
+        self.assertEqual(self.befehle.get_nowait().aktion, "alarmton_rotation")
+
+    def test_alle_knoepfe_sind_bekannte_befehle(self):
+        from telegram_bot import KNOPF_BEFEHLE, MENUE_BEFEHLE
+
+        bekannt = set(TelegramBot.AKTIONEN) | {
+            "/start", "/hilfe", "/status", "/strom_aus", "/abbrechen", "/knoepfe", "/knoepfe_aus",
+        }
+        self.assertLessEqual(set(KNOPF_BEFEHLE.values()), bekannt)
+        self.assertLessEqual({f"/{b}" for b, _ in MENUE_BEFEHLE}, bekannt)
+
+    def test_knoepfe_ein_und_ausblenden(self):
+        from telegram_bot import HAUPTTASTATUR, KEINE_TASTATUR
+
+        self.bot._verarbeite_update(self.update("/knoepfe"))
+        self.assertIs(self.bot.senden.call_args.args[2], HAUPTTASTATUR)
+        self.bot._verarbeite_update(self.update("/knoepfe_aus"))
+        self.assertIs(self.bot.senden.call_args.args[2], KEINE_TASTATUR)
+
+    def test_strom_aus_knopf_zeigt_bestaetigung_und_stellt_tastatur_wieder_her(self):
+        from telegram_bot import BESTAETIGUNGSTASTATUR, HAUPTTASTATUR
+
+        bot = TelegramBot(
+            self.bot.konfiguration, self.befehle, self.status,
+            Path(self.verzeichnis.name), oeffner=Mock(),
+        )
+        bot._api = Mock()
+        bot._verarbeite_update(self.update("⏻ Strom aus"))
+        self.assertTrue(self.befehle.empty())
+        bot._verarbeite_update(self.update("✅ Ja, Strom ausschalten"))
+        self.assertEqual(self.befehle.get_nowait().aktion, "strom_aus")
+        bot.senden(99, "Shelly-Ausgang ausgeschaltet.")
+        bot.senden(99, "Folgenachricht")
+        bot._ausgaenge.put(None)
+        bot._sendeschleife()
+        markups = [c.args[1].get("reply_markup") for c in bot._api.call_args_list]
+        self.assertEqual(markups, [BESTAETIGUNGSTASTATUR, HAUPTTASTATUR, None])
+
     def test_strom_aus_benoetigt_bestaetigung(self):
         self.bot._verarbeite_update(self.update("/strom_aus"))
         self.assertTrue(self.befehle.empty())

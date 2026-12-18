@@ -28,9 +28,62 @@ HILFE = f"""Verfuegbare Befehle:
 /loop_an - Wiedergabe wiederholen
 /loop_aus - Wiederholung ausschalten
 /wiedergabe_stop - Wiedergabe beenden
+/knoepfe - Knoepfe unter dem Eingabefeld einblenden
+/knoepfe_aus - Knoepfe ausblenden
 
 Eine Audiodatei als Dokument senden, um sie zu speichern.
 Formate: {AUDIO_FORMATE}."""
+
+
+# Beschriftung der Knoepfe -> Befehl. Die Reihenfolge der Zeilen bestimmt das Layout.
+KNOPF_ZEILEN = (
+    (("📊 Status", "/status"),),
+    (("🔔 Alarm an", "/alarm_an"), ("🔕 Alarm aus", "/alarm_aus")),
+    (("🎲 Ton: Zufall", "/alarmton_zufall"), ("🔁 Ton: Rotation", "/alarmton_rotation")),
+    (("🔌 Strom an", "/strom_an"), ("⏻ Strom aus", "/strom_aus")),
+    (("▶️ Abspielen", "/abspielen"), ("⏹ Wiedergabe stopp", "/wiedergabe_stop")),
+    (("🔂 Loop an", "/loop_an"), ("➡️ Loop aus", "/loop_aus")),
+    (("❓ Hilfe", "/hilfe"),),
+)
+BESTAETIGUNG_ZEILEN = (
+    (("✅ Ja, Strom ausschalten", "/strom_aus_bestaetigen"),),
+    (("✖️ Abbrechen", "/abbrechen"),),
+)
+KNOPF_BEFEHLE = {
+    beschriftung: befehl
+    for zeilen in (KNOPF_ZEILEN, BESTAETIGUNG_ZEILEN)
+    for zeile in zeilen
+    for beschriftung, befehl in zeile
+}
+MENUE_BEFEHLE = (
+    ("status", "Aktuelle Werte"),
+    ("alarm_an", "Alarmton starten"),
+    ("alarm_aus", "Alarmton stoppen"),
+    ("alarmton_zufall", "Je Alarm 1x zufaelliger Ton"),
+    ("alarmton_rotation", "Nach jedem Dateiende naechster Ton"),
+    ("strom_an", "Shelly einschalten"),
+    ("strom_aus", "Shelly ausschalten (mit Bestaetigung)"),
+    ("abspielen", "Hochgeladene Audiodatei abspielen"),
+    ("wiedergabe_stop", "Wiedergabe beenden"),
+    ("loop_an", "Wiedergabe wiederholen"),
+    ("loop_aus", "Wiederholung ausschalten"),
+    ("knoepfe", "Knoepfe einblenden"),
+    ("knoepfe_aus", "Knoepfe ausblenden"),
+    ("hilfe", "Befehlsuebersicht"),
+)
+
+
+def tastatur(zeilen) -> dict:
+    return {
+        "keyboard": [[{"text": beschriftung} for beschriftung, _ in zeile] for zeile in zeilen],
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+
+
+HAUPTTASTATUR = tastatur(KNOPF_ZEILEN)
+BESTAETIGUNGSTASTATUR = {**tastatur(BESTAETIGUNG_ZEILEN), "is_persistent": False}
+KEINE_TASTATUR = {"remove_keyboard": True}
 
 
 class TelegramFehler(RuntimeError):
@@ -192,6 +245,8 @@ class TelegramBot:
         self._ausgaenge: queue.Queue = queue.Queue()
         self._threads = []
         self._offset: Optional[int] = None
+        # Chats, in denen nach einer Rueckfrage die Haupttastatur zurueckkommen soll.
+        self._tastatur_zurueck: set = set()
 
     def starten(self) -> None:
         self.upload_verzeichnis.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -209,8 +264,17 @@ class TelegramBot:
         for thread in self._threads:
             thread.join(timeout=2)
 
-    def senden(self, chat_id: int, text: str) -> None:
-        self._ausgaenge.put((chat_id, text))
+    def senden(self, chat_id: int, text: str, tastatur: Optional[dict] = None) -> None:
+        self._ausgaenge.put((chat_id, text, tastatur))
+
+    def _menue_eintragen(self) -> None:
+        try:
+            self._api(
+                "setMyCommands",
+                {"commands": [{"command": b, "description": t} for b, t in MENUE_BEFEHLE]},
+            )
+        except TelegramFehler as fehler:
+            PROTOKOLL.warning("Telegram-Befehlsmenue nicht gesetzt: %s", fehler)
 
     def _api(self, methode: str, daten: Optional[dict] = None, timeout: float = 10):
         anfrage = urllib.request.Request(
@@ -236,13 +300,21 @@ class TelegramBot:
                 continue
             if ausgang is None:
                 break
-            chat_id, text = ausgang
+            chat_id, text, markup = ausgang
+            if markup is None and chat_id in self._tastatur_zurueck:
+                markup = HAUPTTASTATUR
+            if markup is not BESTAETIGUNGSTASTATUR:
+                self._tastatur_zurueck.discard(chat_id)
+            daten = {"chat_id": chat_id, "text": text}
+            if markup is not None:
+                daten["reply_markup"] = markup
             try:
-                self._api("sendMessage", {"chat_id": chat_id, "text": text})
+                self._api("sendMessage", daten)
             except TelegramFehler as fehler:
                 PROTOKOLL.error("Telegram-Versand: %s", fehler)
 
     def _empfangsschleife(self) -> None:
+        self._menue_eintragen()
         while not self._stopp.is_set():
             daten = {"timeout": 20, "allowed_updates": ["message"]}
             if self._offset is not None:
@@ -274,13 +346,27 @@ class TelegramBot:
             self._audio_empfangen(nachricht, chat_id)
             return
         text = (nachricht.get("text") or "").strip()
+        text = KNOPF_BEFEHLE.get(text, text)
         befehl = text.split(maxsplit=1)[0].split("@", maxsplit=1)[0].lower() if text else ""
-        if befehl in ("/start", "/hilfe"):
+        if befehl == "/start":
+            self.senden(chat_id, HILFE, HAUPTTASTATUR)
+        elif befehl == "/hilfe":
             self.senden(chat_id, HILFE)
+        elif befehl == "/knoepfe":
+            self.senden(chat_id, "Knoepfe eingeblendet. Ausblenden mit /knoepfe_aus.", HAUPTTASTATUR)
+        elif befehl == "/knoepfe_aus":
+            self.senden(chat_id, "Knoepfe ausgeblendet. Wieder einblenden mit /knoepfe.", KEINE_TASTATUR)
         elif befehl == "/status":
             self.senden(chat_id, self.status.als_text())
         elif befehl == "/strom_aus":
-            self.senden(chat_id, "Zum wirklichen Ausschalten: /strom_aus_bestaetigen")
+            self._tastatur_zurueck.add(chat_id)
+            self.senden(
+                chat_id,
+                "Shelly wirklich ausschalten? Knopf druecken oder /strom_aus_bestaetigen senden.",
+                BESTAETIGUNGSTASTATUR,
+            )
+        elif befehl == "/abbrechen":
+            self.senden(chat_id, "Ausschalten abgebrochen.")
         elif befehl in self.AKTIONEN:
             self.befehle.put(BotBefehl(self.AKTIONEN[befehl], chat_id, benutzer_id))
         else:

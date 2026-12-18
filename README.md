@@ -245,6 +245,10 @@ Befehle:
 | `/loop_aus` | Loop für die nächste Wiedergabe deaktivieren |
 | `/wiedergabe_stop` | Hochgeladene Wiedergabe beenden |
 | `/hilfe` | Befehlsübersicht |
+| `/knoepfe` | Knöpfe unter dem Eingabefeld einblenden |
+| `/knoepfe_aus` | Knöpfe ausblenden |
+
+Für die Bedienung am Smartphone gibt es Knöpfe unter dem Eingabefeld (Status, Alarm an/aus, Ton: Zufall/Rotation, Strom an/aus, Abspielen/Stopp, Loop an/aus, Hilfe). Sie erscheinen bei `/start` oder `/knoepfe` und lassen sich mit `/knoepfe_aus` entfernen oder über das Tastatursymbol in Telegram einklappen. „Strom aus“ fragt mit eigenen Knöpfen nach einer Bestätigung; danach erscheinen wieder die normalen Knöpfe. Zusätzlich trägt der Bot beim Start alle Befehle in das Telegram-Menü (Schaltfläche „Menü“ links neben dem Eingabefeld) ein.
 
 Eine Audiodatei als Dokument an den Bot senden. Akzeptiert werden WAV, MP3, AAC, M4A/MP4, OGG, OPUS, FLAC, WMA und AIFF, standardmäßig bis 10 MiB und 300 Sekunden. Nicht-WAV-Dateien prüft `ffprobe` auf eine gültige Tonspur und die Dauer. Die Datei wird mit ihrer Endung als `audio_uploads/letzte.<endung>` gespeichert und ersetzt die vorherige erst nach erfolgreicher Prüfung. Telegram-Sprachnachrichten werden nicht angenommen; die Datei muss als Dokument gesendet werden.
 
