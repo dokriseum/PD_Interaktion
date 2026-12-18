@@ -236,6 +236,8 @@ Befehle:
 | `/alarm_an` | Alarmton aus `audio/alarm/` wiederholt abspielen |
 | `/alarmton_zufall` | Je Alarm einmal zufällig einen Ton wählen und wiederholen (Standard) |
 | `/alarmton_rotation` | Mit zufälligem Ton beginnen, nach jedem Dateiende zum nächsten Ton im Verzeichnis wechseln |
+| `/alarmton_waehlen` | Alle Alarmtöne als Knöpfe anzeigen; der gewählte Ton wird bei jedem Alarm gespielt |
+| `/schwellenwert` | Schwellenwert ändern: Vorschläge antippen oder Zahl senden; direkt auch `/schwellenwert 15` |
 | `/alarm_aus` | Alarmton stoppen; die Leistungsüberwachung bleibt eingeschaltet |
 | `/strom_an` | Shelly-Ausgang einschalten |
 | `/strom_aus` | Hinweis auf die erforderliche Bestätigung anzeigen |
@@ -248,7 +250,11 @@ Befehle:
 | `/knoepfe` | Knöpfe unter dem Eingabefeld einblenden |
 | `/knoepfe_aus` | Knöpfe ausblenden |
 
-Für die Bedienung am Smartphone gibt es Knöpfe unter dem Eingabefeld (Status, Alarm an/aus, Ton: Zufall/Rotation, Strom an/aus, Abspielen/Stopp, Loop an/aus, Hilfe). Sie erscheinen bei `/start` oder `/knoepfe` und lassen sich mit `/knoepfe_aus` entfernen oder über das Tastatursymbol in Telegram einklappen. „Strom aus“ fragt mit eigenen Knöpfen nach einer Bestätigung; danach erscheinen wieder die normalen Knöpfe. Zusätzlich trägt der Bot beim Start alle Befehle in das Telegram-Menü (Schaltfläche „Menü“ links neben dem Eingabefeld) ein.
+Für die Bedienung am Smartphone gibt es Knöpfe unter dem Eingabefeld (Status, Alarm an/aus, Ton: Zufall/Rotation, Ton wählen, Schwellenwert, Strom an/aus, Abspielen/Stopp, Loop an/aus, Hilfe). Sie erscheinen bei `/start` oder `/knoepfe` und lassen sich mit `/knoepfe_aus` entfernen oder über das Tastatursymbol in Telegram einklappen. „Strom aus“ fragt mit eigenen Knöpfen nach einer Bestätigung; danach erscheinen wieder die normalen Knöpfe. Startet der Alarm automatisch, weil die Leistung zu lange über dem Schwellenwert liegt, schickt der Bot allen freigegebenen Benutzern eine Meldung mit Leistung, Schwellenwert und gespieltem Alarmton; eine zweite folgt, wenn die Leistung wieder darunter fällt. Die Meldung kommt nur bei Benutzern an, die den Bot mindestens einmal mit `/start` angeschrieben haben.
+
+Ein per Telegram gesetzter Schwellenwert (mehr als 0 bis 100000 W) gilt ab der nächsten Messung und hat Vorrang vor `schwellenwert_watt` in `config.json`. Er wird wie Alarmton-Modus und fester Ton in `einstellungen.json` gespeichert. Um wieder den Wert aus `config.json` zu verwenden, den Eintrag `schwellenwert_watt` aus `einstellungen.json` löschen und den Dienst neu starten. Fehlt ein fest gewählter Ton später im Verzeichnis, wird zufällig gewählt und eine Warnung protokolliert.
+
+Zusätzlich trägt der Bot beim Start alle Befehle in das Telegram-Menü (Schaltfläche „Menü“ links neben dem Eingabefeld) ein.
 
 Eine Audiodatei als Dokument an den Bot senden. Akzeptiert werden WAV, MP3, AAC, M4A/MP4, OGG, OPUS, FLAC, WMA und AIFF, standardmäßig bis 10 MiB und 300 Sekunden. Nicht-WAV-Dateien prüft `ffprobe` auf eine gültige Tonspur und die Dauer. Die Datei wird mit ihrer Endung als `audio_uploads/letzte.<endung>` gespeichert und ersetzt die vorherige erst nach erfolgreicher Prüfung. Telegram-Sprachnachrichten werden nicht angenommen; die Datei muss als Dokument gesendet werden.
 

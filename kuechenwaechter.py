@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import urllib.request
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from audio_formate import AUDIO_ENDUNGEN, AudioFormatFehler, als_pcm_wav
 from lcd import Lcd2004, LcdFehler, anzeige_zeilen
 from telegram_bot import (
+    ton_tastatur,
     Betriebsstatus,
     TelegramBot,
     TelegramFehler,
@@ -33,7 +34,8 @@ from telegram_bot import (
 
 BASISVERZEICHNIS = Path(__file__).resolve().parent
 EINSTELLUNGEN_DATEI = BASISVERZEICHNIS / "einstellungen.json"
-ALARMTON_MODI = ("zufall", "rotation")
+ALARMTON_MODI = ("zufall", "rotation", "fest")
+SCHWELLENWERT_MAX_WATT = 100000.0
 PROTOKOLL = logging.getLogger("kuechenwaechter")
 
 
@@ -252,6 +254,8 @@ class AlarmEreignis(Enum):
 class AlarmLogik:
     def __init__(self, konfiguration: Konfiguration):
         self.konfiguration = konfiguration
+        # Per Telegram aenderbar; die Konfiguration selbst ist unveraenderlich.
+        self.schwellenwert_watt = konfiguration.schwellenwert_watt
         self.ueber_schwelle_seit: Optional[float] = None
         self.alarm_gestartet_um: Optional[float] = None
         self.alarm_aktiv = False
@@ -272,7 +276,7 @@ class AlarmLogik:
         if not math.isfinite(leistung_watt):
             raise ValueError("leistung_watt muss endlich sein.")
 
-        if leistung_watt < self.konfiguration.schwellenwert_watt:
+        if leistung_watt < self.schwellenwert_watt:
             self.ueber_schwelle_seit = None
             self.alarm_gestartet_um = None
             if self.alarm_aktiv:
@@ -308,8 +312,10 @@ class AudioAlarm:
         self._dauerbefehl: list = []
         self._dauerdatei: Optional[Path] = None
         self._dauer_alarmmodus = False
-        # False: ein zufaelliger Ton je Alarm; True: nach jedem Dateiende der naechste.
-        self.rotation = False
+        # zufall: je Alarm ein zufaelliger Ton; rotation: nach jedem Dateiende der
+        # naechste; fest: immer feste_datei (Dateiname in audio/alarm/).
+        self.modus = "zufall"
+        self.feste_datei: Optional[str] = None
         self._prozess = None
         self._thread = None
         self._einmal_prozesse = set()
@@ -401,10 +407,17 @@ class AudioAlarm:
         if datei is not None:
             return datei, self._befehl(datei)
         kandidaten = self._alarmdateien()
+        fest = [d for d in kandidaten if self.modus == "fest" and d.name == self.feste_datei]
         if nach in kandidaten:
             index = kandidaten.index(nach) + 1
             reihenfolge = kandidaten[index:] + kandidaten[:index]
+        elif fest:
+            reihenfolge = fest + [d for d in kandidaten if d not in fest]
         else:
+            if self.modus == "fest":
+                PROTOKOLL.warning(
+                    "Fester Alarmton %s nicht gefunden, waehle zufaellig.", self.feste_datei
+                )
             erste = random.choice(kandidaten)
             reihenfolge = [erste] + [d for d in kandidaten if d != erste]
         letzter_fehler = None
@@ -415,6 +428,19 @@ class AudioAlarm:
                 PROTOKOLL.warning("Alarmton %s uebersprungen: %s", kandidat.name, fehler)
                 letzter_fehler = fehler
         raise Audiofehler(f"Kein Alarmton abspielbar: {letzter_fehler}")
+
+    @property
+    def aktuelle_datei(self) -> Optional[Path]:
+        with self._sperre:
+            return self._dauerdatei if self._daueraktiv else None
+
+    def _naechste_nach_ende(self, aktuell: Optional[Path]) -> Optional[tuple]:
+        """Liefert (Datei, Befehl), falls nach einem Dateiende gewechselt wird."""
+        if self.modus == "rotation":
+            return self._alarm_waehlen(nach=aktuell)
+        if self.modus == "fest" and (aktuell is None or aktuell.name != self.feste_datei):
+            return self._alarm_waehlen()
+        return None
 
     def abspielen(self, datei: Optional[Path] = None):
         _datei, befehl = self._alarm_waehlen(datei)
@@ -473,21 +499,19 @@ class AudioAlarm:
             with self._sperre:
                 if self._daueraktiv and prozess.poll() is None:
                     prozess.terminate()
-                rotieren = (
-                    self._daueraktiv and self._dauer_alarmmodus and self.rotation
-                )
+                wechseln = self._daueraktiv and self._dauer_alarmmodus
                 aktuell = self._dauerdatei
 
-            if rotieren:
+            if wechseln:
                 # Ausserhalb der Sperre: eine neue Datei muss evtl. umgewandelt werden.
                 try:
-                    naechste, befehl = self._alarm_waehlen(nach=aktuell)
+                    naechste = self._naechste_nach_ende(aktuell)
                 except Audiofehler as fehler:
-                    PROTOKOLL.error("Rotation: %s", fehler)
-                else:
+                    PROTOKOLL.error("Alarmtonwechsel: %s", fehler)
+                    naechste = None
+                if naechste is not None:
                     with self._sperre:
-                        self._dauerdatei = naechste
-                        self._dauerbefehl = befehl
+                        self._dauerdatei, self._dauerbefehl = naechste
 
         with self._sperre:
             self._prozess = None
@@ -558,6 +582,17 @@ def ende_pfad(cfg: Konfiguration) -> Path:
     return pfad if pfad.is_absolute() else BASISVERZEICHNIS / pfad
 
 
+def _speichern(werte: Dict[str, Any]) -> str:
+    """Speichert Telegram-Einstellungen; liefert einen Hinweis, falls das scheitert."""
+    try:
+        for schluessel, wert in werte.items():
+            einstellung_speichern(schluessel, wert)
+    except OSError as fehler:
+        PROTOKOLL.error("Einstellung nicht gespeichert: %s", fehler)
+        return " Achtung: konnte nicht gespeichert werden und gilt nur bis zum Neustart."
+    return ""
+
+
 def telegram_befehle_verarbeiten(
     telegram: TelegramBot,
     status: Betriebsstatus,
@@ -595,21 +630,50 @@ def telegram_befehle_verarbeiten(
                 loop = befehl.aktion == "loop_an"
                 status.aktualisieren(loop_aktiv=loop)
                 antwort = f"Loop {'eingeschaltet' if loop else 'ausgeschaltet'}; gilt bei der naechsten Wiedergabe."
-            elif befehl.aktion in ("alarmton_zufall", "alarmton_rotation"):
+            elif befehl.aktion in ("alarmton_zufall", "alarmton_rotation", "alarmton_fest"):
                 modus = befehl.aktion.split("_", 1)[1]
-                audio.rotation = modus == "rotation"
-                status.aktualisieren(alarmton_modus=modus)
-                try:
-                    einstellung_speichern("alarmton_modus", modus)
-                    gespeichert = ""
-                except OSError as fehler:
-                    PROTOKOLL.error("Einstellung nicht gespeichert: %s", fehler)
-                    gespeichert = " Achtung: konnte nicht gespeichert werden und gilt nur bis zum Neustart."
-                if audio.rotation:
-                    antwort = "Alarmton rotiert: Nach jedem Dateiende folgt der naechste Ton aus audio/alarm/."
+                werte = {"alarmton_modus": modus}
+                if modus == "fest":
+                    namen = [d.name for d in audio._alarmdateien()]
+                    if befehl.wert not in namen:
+                        raise Audiofehler(f"Alarmton nicht gefunden: {befehl.wert}")
+                    audio.feste_datei = werte["alarmton_datei"] = befehl.wert
+                audio.modus = modus
+                status.aktualisieren(**werte)
+                antwort = {
+                    "zufall": "Alarmton zufaellig: Je Alarm wird einmal zufaellig ein Ton gewaehlt und wiederholt.",
+                    "rotation": "Alarmton rotiert: Nach jedem Dateiende folgt der naechste Ton aus audio/alarm/.",
+                    "fest": f"Fester Alarmton: {befehl.wert}",
+                }[modus]
+                antwort += " Gilt sofort, auch fuer einen laufenden Alarm."
+                antwort += _speichern(werte)
+            elif befehl.aktion == "alarmton_liste":
+                namen = [d.name for d in audio._alarmdateien()]
+                aktuell = audio.feste_datei if audio.modus == "fest" else None
+                telegram.senden(
+                    befehl.chat_id,
+                    "Welcher Alarmton soll immer gespielt werden?"
+                    + (f" Aktuell: {aktuell}" if aktuell else ""),
+                    ton_tastatur(namen),
+                )
+                continue
+            elif befehl.aktion == "schwellenwert":
+                wert = befehl.wert
+                if (
+                    not isinstance(wert, (int, float))
+                    or not math.isfinite(wert)
+                    or not 0 < wert <= SCHWELLENWERT_MAX_WATT
+                ):
+                    antwort = f"Ungueltiger Schwellenwert. Erlaubt: mehr als 0 bis {SCHWELLENWERT_MAX_WATT:g} W."
                 else:
-                    antwort = "Alarmton fest: Je Alarm wird einmal zufaellig ein Ton gewaehlt und wiederholt."
-                antwort += " Gilt sofort, auch fuer einen laufenden Alarm." + gespeichert
+                    alt = logik.schwellenwert_watt
+                    logik.schwellenwert_watt = float(wert)
+                    status.aktualisieren(schwellenwert=float(wert))
+                    PROTOKOLL.warning("Schwellenwert per Telegram: %.1f W -> %.1f W", alt, wert)
+                    antwort = (
+                        f"Schwellenwert: {alt:g} W -> {wert:g} W. "
+                        "Gilt ab der naechsten Messung."
+                    ) + _speichern({"schwellenwert_watt": float(wert)})
             elif befehl.aktion == "abspielen":
                 if logik.alarm_aktiv or status.snapshot()["alarmton_aktiv"]:
                     antwort = "Waehrend eines Alarms ist keine andere Wiedergabe moeglich."
@@ -659,7 +723,7 @@ def lcd_aktualisieren(
     try:
         lcd.anzeigen(
             leistung,
-            cfg.schwellenwert_watt,
+            logik.schwellenwert_watt,
             aktiv_sekunden,
             cfg.alarm_nach_sekunden,
             logik.alarm_aktiv,
@@ -684,7 +748,8 @@ def ueberwachung(
     naechste_messung = None
     letzte_leistung = None
     messfehler = False
-    PROTOKOLL.info("Kuechenwaechter gestartet. Schwellenwert: %.1f W", cfg.schwellenwert_watt)
+    status.aktualisieren(schwellenwert=logik.schwellenwert_watt)
+    PROTOKOLL.info("Kuechenwaechter gestartet. Schwellenwert: %.1f W", logik.schwellenwert_watt)
 
     while not stopp.is_set():
         jetzt = time.monotonic()
@@ -708,16 +773,32 @@ def ueberwachung(
                         cfg.alarm_nach_sekunden,
                     )
                     audio.wiedergabe_stoppen()
+                    tonfehler = None
                     try:
                         audio.daueralarm_starten()
                     except Audiofehler as fehler:
+                        tonfehler = fehler
                         PROTOKOLL.error("Alarmton: %s", fehler)
+                    if telegram is not None:
+                        ton = audio.aktuelle_datei
+                        telegram.benachrichtigen(
+                            f"⚠️ Alarm! Leistung {leistung:.1f} W liegt seit "
+                            f"{cfg.alarm_nach_sekunden:g} s ueber dem Schwellenwert "
+                            f"von {logik.schwellenwert_watt:g} W."
+                            + (f"\nAlarmton: {ton.name}" if ton else "")
+                            + (f"\nAlarmton konnte nicht abgespielt werden: {tonfehler}" if tonfehler else "")
+                            + "\nStoppen mit 🔕 Alarm aus."
+                        )
                 elif ereignis == AlarmEreignis.STOPPEN:
                     PROTOKOLL.warning(
                         "Leistung unter Schwellenwert: Daueralarm gestoppt, Endton folgt."
                     )
                     audio.daueralarm_stoppen()
                     status.aktualisieren(alarmton_aktiv=False)
+                    if telegram is not None:
+                        telegram.benachrichtigen(
+                            f"✅ Alarm beendet: Leistung wieder unter dem Schwellenwert ({leistung:.1f} W)."
+                        )
                     try:
                         audio.ende_abspielen()
                     except Audiofehler as fehler:
@@ -789,6 +870,15 @@ def main() -> int:
     )
     try:
         cfg = Konfiguration.laden(args.config)
+        einstellungen = einstellungen_laden()
+        gespeichert = einstellungen.get("schwellenwert_watt")
+        if (
+            isinstance(gespeichert, (int, float))
+            and not isinstance(gespeichert, bool)
+            and math.isfinite(gespeichert)
+            and 0 < gespeichert <= SCHWELLENWERT_MAX_WATT
+        ):
+            cfg = replace(cfg, schwellenwert_watt=float(gespeichert))
         lcd = None
         if cfg.lcd_aktiviert:
             try:
@@ -871,12 +961,13 @@ def main() -> int:
         signal.signal(signal.SIGTERM, stoppen)
         signal.signal(signal.SIGINT, stoppen)
 
-        modus = einstellungen_laden().get("alarmton_modus", "zufall")
+        modus = einstellungen.get("alarmton_modus", "zufall")
         if modus not in ALARMTON_MODI:
             modus = "zufall"
-        audio.rotation = modus == "rotation"
+        audio.modus = modus
+        audio.feste_datei = einstellungen.get("alarmton_datei")
         status = Betriebsstatus()
-        status.aktualisieren(alarmton_modus=modus)
+        status.aktualisieren(alarmton_modus=modus, alarmton_datei=audio.feste_datei)
         telegram = None
         try:
             telegram_cfg = TelegramKonfiguration.laden(

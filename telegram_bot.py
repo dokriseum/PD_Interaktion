@@ -8,7 +8,7 @@ import threading
 import urllib.request
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 from urllib.error import URLError
 
 from audio_formate import AUDIO_ENDUNGEN, AUDIO_FORMATE, AudioFormatFehler, audiodauer
@@ -21,6 +21,8 @@ HILFE = f"""Verfuegbare Befehle:
 /alarm_aus - Alarmton stoppen
 /alarmton_zufall - je Alarm einmal zufaellig waehlen
 /alarmton_rotation - nach jedem Dateiende naechster Ton
+/alarmton_waehlen - einen festen Alarmton auswaehlen
+/schwellenwert 15 - Schwellenwert in Watt setzen
 /strom_an - Shelly einschalten
 /strom_aus - Ausschaltung vorbereiten
 /strom_aus_bestaetigen - Shelly wirklich ausschalten
@@ -40,15 +42,19 @@ KNOPF_ZEILEN = (
     (("📊 Status", "/status"),),
     (("🔔 Alarm an", "/alarm_an"), ("🔕 Alarm aus", "/alarm_aus")),
     (("🎲 Ton: Zufall", "/alarmton_zufall"), ("🔁 Ton: Rotation", "/alarmton_rotation")),
+    (("🎵 Ton waehlen", "/alarmton_waehlen"), ("⚡ Schwellenwert", "/schwellenwert")),
     (("🔌 Strom an", "/strom_an"), ("⏻ Strom aus", "/strom_aus")),
     (("▶️ Abspielen", "/abspielen"), ("⏹ Wiedergabe stopp", "/wiedergabe_stop")),
     (("🔂 Loop an", "/loop_an"), ("➡️ Loop aus", "/loop_aus")),
     (("❓ Hilfe", "/hilfe"),),
 )
+ABBRECHEN = (("✖️ Abbrechen", "/abbrechen"),)
 BESTAETIGUNG_ZEILEN = (
     (("✅ Ja, Strom ausschalten", "/strom_aus_bestaetigen"),),
-    (("✖️ Abbrechen", "/abbrechen"),),
+    ABBRECHEN,
 )
+SCHWELLENWERT_VORSCHLAEGE = (5, 10, 20, 50, 100, 200, 500, 1000, 2000)
+TON_PRAEFIX = "🎵 "
 KNOPF_BEFEHLE = {
     beschriftung: befehl
     for zeilen in (KNOPF_ZEILEN, BESTAETIGUNG_ZEILEN)
@@ -61,6 +67,8 @@ MENUE_BEFEHLE = (
     ("alarm_aus", "Alarmton stoppen"),
     ("alarmton_zufall", "Je Alarm 1x zufaelliger Ton"),
     ("alarmton_rotation", "Nach jedem Dateiende naechster Ton"),
+    ("alarmton_waehlen", "Festen Alarmton auswaehlen"),
+    ("schwellenwert", "Schwellenwert in Watt aendern"),
     ("strom_an", "Shelly einschalten"),
     ("strom_aus", "Shelly ausschalten (mit Bestaetigung)"),
     ("abspielen", "Hochgeladene Audiodatei abspielen"),
@@ -81,8 +89,34 @@ def tastatur(zeilen) -> dict:
     }
 
 
+def rueckfrage_tastatur(zeilen) -> dict:
+    """Voruebergehende Tastatur; danach kommt automatisch die Haupttastatur zurueck."""
+    return {**tastatur(zeilen), "is_persistent": False}
+
+
+def ton_tastatur(namen: Sequence[str]) -> dict:
+    zeilen = tuple(((f"{TON_PRAEFIX}{name}", ""),) for name in namen)
+    return rueckfrage_tastatur(zeilen + (ABBRECHEN,))
+
+
+def schwellenwert_tastatur() -> dict:
+    vorschlaege = [(f"{w} W", "") for w in SCHWELLENWERT_VORSCHLAEGE]
+    zeilen = tuple(tuple(vorschlaege[i:i + 3]) for i in range(0, len(vorschlaege), 3))
+    return rueckfrage_tastatur(zeilen + (ABBRECHEN,))
+
+
+def watt_lesen(text: str) -> Optional[float]:
+    """Liest Eingaben wie '15', '15,5' oder '15 W'; None bei ungueltigem Text."""
+    text = text.strip().lower().removesuffix("watt").removesuffix("w").strip()
+    try:
+        wert = float(text.replace(",", "."))
+    except ValueError:
+        return None
+    return wert if math.isfinite(wert) else None
+
+
 HAUPTTASTATUR = tastatur(KNOPF_ZEILEN)
-BESTAETIGUNGSTASTATUR = {**tastatur(BESTAETIGUNG_ZEILEN), "is_persistent": False}
+BESTAETIGUNGSTASTATUR = rueckfrage_tastatur(BESTAETIGUNG_ZEILEN)
 KEINE_TASTATUR = {"remove_keyboard": True}
 
 
@@ -155,6 +189,7 @@ class BotBefehl:
     aktion: str
     chat_id: int
     benutzer_id: int
+    wert: Any = None
 
 
 class Betriebsstatus:
@@ -169,6 +204,8 @@ class Betriebsstatus:
             "messfehler": None,
             "loop_aktiv": False,
             "alarmton_modus": "zufall",
+            "alarmton_datei": None,
+            "schwellenwert": None,
             "audio_vorhanden": False,
         }
 
@@ -190,13 +227,18 @@ class Betriebsstatus:
 
         leistung = werte["leistung"]
         leistung_text = "-- W" if leistung is None else f"{leistung:.1f} W"
+        schwelle = werte["schwellenwert"]
+        auswahl = {
+            "rotation": "rotierend",
+            "fest": f"fest: {werte['alarmton_datei']}",
+        }.get(werte["alarmton_modus"], "1x zufaellig je Alarm")
         zeilen = [
             f"Ueberwachung: {an_aus(werte['ueberwachung_aktiv'])}",
             f"Leistung: {leistung_text}",
+            "Schwellenwert: " + ("--" if schwelle is None else f"{schwelle:g} W"),
             f"Shelly-Ausgang: {an_aus(werte['shelly_ausgang'])}",
             f"Alarmton: {'aktiv' if werte['alarm_aktiv'] or werte['alarmton_aktiv'] else 'aus'}",
-            "Alarmton-Auswahl: "
-            + ("rotierend" if werte["alarmton_modus"] == "rotation" else "1x zufaellig je Alarm"),
+            f"Alarmton-Auswahl: {auswahl}",
             f"Loop: {an_aus(werte['loop_aktiv'], 'aus')}",
             f"Audiodatei: {'vorhanden' if werte['audio_vorhanden'] else 'keine'}",
         ]
@@ -247,6 +289,8 @@ class TelegramBot:
         self._offset: Optional[int] = None
         # Chats, in denen nach einer Rueckfrage die Haupttastatur zurueckkommen soll.
         self._tastatur_zurueck: set = set()
+        # Chats, deren naechste Zahl als neuer Schwellenwert gilt.
+        self._erwartet_schwellenwert: set = set()
 
     def starten(self) -> None:
         self.upload_verzeichnis.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -266,6 +310,11 @@ class TelegramBot:
 
     def senden(self, chat_id: int, text: str, tastatur: Optional[dict] = None) -> None:
         self._ausgaenge.put((chat_id, text, tastatur))
+
+    def benachrichtigen(self, text: str) -> None:
+        """Sendet eine Meldung an alle freigegebenen Benutzer (privater Chat)."""
+        for benutzer_id in self.konfiguration.erlaubte_benutzer_ids:
+            self.senden(benutzer_id, text)
 
     def _menue_eintragen(self) -> None:
         try:
@@ -303,7 +352,9 @@ class TelegramBot:
             chat_id, text, markup = ausgang
             if markup is None and chat_id in self._tastatur_zurueck:
                 markup = HAUPTTASTATUR
-            if markup is not BESTAETIGUNGSTASTATUR:
+            if markup is not None and markup.get("is_persistent") is False:
+                self._tastatur_zurueck.add(chat_id)
+            else:
                 self._tastatur_zurueck.discard(chat_id)
             daten = {"chat_id": chat_id, "text": text}
             if markup is not None:
@@ -346,9 +397,43 @@ class TelegramBot:
             self._audio_empfangen(nachricht, chat_id)
             return
         text = (nachricht.get("text") or "").strip()
+        if text.startswith(TON_PRAEFIX) and text not in KNOPF_BEFEHLE:
+            self._erwartet_schwellenwert.discard(chat_id)
+            name = text[len(TON_PRAEFIX):].strip()
+            self.befehle.put(BotBefehl("alarmton_fest", chat_id, benutzer_id, name))
+            return
         text = KNOPF_BEFEHLE.get(text, text)
-        befehl = text.split(maxsplit=1)[0].split("@", maxsplit=1)[0].lower() if text else ""
-        if befehl == "/start":
+        if chat_id in self._erwartet_schwellenwert and not text.startswith("/"):
+            wert = watt_lesen(text)
+            if wert is None:
+                self.senden(chat_id, "Bitte eine Zahl in Watt senden, z. B. 15, oder ✖️ Abbrechen.")
+                return
+            self._erwartet_schwellenwert.discard(chat_id)
+            self.befehle.put(BotBefehl("schwellenwert", chat_id, benutzer_id, wert))
+            return
+        self._erwartet_schwellenwert.discard(chat_id)
+        teile = text.split(maxsplit=1)
+        befehl = teile[0].split("@", maxsplit=1)[0].lower() if text else ""
+        argument = teile[1] if len(teile) > 1 else ""
+        if befehl == "/schwellenwert":
+            if argument:
+                wert = watt_lesen(argument)
+                if wert is None:
+                    self.senden(chat_id, "Ungueltige Zahl. Beispiel: /schwellenwert 15")
+                else:
+                    self.befehle.put(BotBefehl("schwellenwert", chat_id, benutzer_id, wert))
+                return
+            self._erwartet_schwellenwert.add(chat_id)
+            aktuell = self.status.snapshot()["schwellenwert"]
+            self.senden(
+                chat_id,
+                ("" if aktuell is None else f"Aktueller Schwellenwert: {aktuell:g} W.\n")
+                + "Neuen Wert antippen oder als Zahl in Watt senden.",
+                schwellenwert_tastatur(),
+            )
+        elif befehl == "/alarmton_waehlen":
+            self.befehle.put(BotBefehl("alarmton_liste", chat_id, benutzer_id))
+        elif befehl == "/start":
             self.senden(chat_id, HILFE, HAUPTTASTATUR)
         elif befehl == "/hilfe":
             self.senden(chat_id, HILFE)
@@ -359,14 +444,13 @@ class TelegramBot:
         elif befehl == "/status":
             self.senden(chat_id, self.status.als_text())
         elif befehl == "/strom_aus":
-            self._tastatur_zurueck.add(chat_id)
             self.senden(
                 chat_id,
                 "Shelly wirklich ausschalten? Knopf druecken oder /strom_aus_bestaetigen senden.",
                 BESTAETIGUNGSTASTATUR,
             )
         elif befehl == "/abbrechen":
-            self.senden(chat_id, "Ausschalten abgebrochen.")
+            self.senden(chat_id, "Abgebrochen.")
         elif befehl in self.AKTIONEN:
             self.befehle.put(BotBefehl(self.AKTIONEN[befehl], chat_id, benutzer_id))
         else:

@@ -319,7 +319,7 @@ class AudioAlarmTest(unittest.TestCase):
                 AudioAlarm(ordner, Path("alarm_ende.wav"), player="aplay").abspielen()
             self.assertEqual(popen.call_args.args[0][-1], str(gut))
 
-    def _dauerlauf(self, rotation, laeufe=5):
+    def _dauerlauf(self, modus, laeufe=5, feste_datei=None):
         """Spielt Daueralarm mit sofort endenden Prozessen; liefert gespielte Dateien."""
         with tempfile.TemporaryDirectory() as verzeichnis:
             ordner = Path(verzeichnis)
@@ -337,7 +337,8 @@ class AudioAlarmTest(unittest.TestCase):
                 return prozess
 
             alarm = AudioAlarm(ordner, Path("alarm_ende.wav"), player="afplay")
-            alarm.rotation = rotation
+            alarm.modus = modus
+            alarm.feste_datei = feste_datei
             with patch("kuechenwaechter.shutil.which", return_value="/usr/bin/afplay"), patch(
                 "kuechenwaechter.subprocess.Popen", side_effect=start
             ), patch("kuechenwaechter.random.choice", side_effect=lambda d: d[1]):
@@ -348,11 +349,30 @@ class AudioAlarmTest(unittest.TestCase):
 
     def test_daueralarm_rotiert_nach_jedem_dateiende(self):
         self.assertEqual(
-            self._dauerlauf(rotation=True), ["b.wav", "c.wav", "a.wav", "b.wav", "c.wav"]
+            self._dauerlauf("rotation"), ["b.wav", "c.wav", "a.wav", "b.wav", "c.wav"]
         )
 
     def test_daueralarm_ohne_rotation_wiederholt_denselben_ton(self):
-        self.assertEqual(self._dauerlauf(rotation=False), ["b.wav"] * 5)
+        self.assertEqual(self._dauerlauf("zufall"), ["b.wav"] * 5)
+
+    def test_fester_alarmton_wird_immer_gespielt(self):
+        self.assertEqual(self._dauerlauf("fest", feste_datei="c.wav"), ["c.wav"] * 5)
+
+    def test_fehlender_fester_alarmton_faellt_auf_zufall_zurueck(self):
+        self.assertEqual(self._dauerlauf("fest", feste_datei="weg.wav"), ["b.wav"] * 5)
+
+    def test_wechsel_auf_festen_ton_greift_nach_dateiende(self):
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            ordner = Path(verzeichnis)
+            for name in ("a.wav", "b.wav"):
+                (ordner / name).write_bytes(b"x")
+            alarm = AudioAlarm(ordner, Path("alarm_ende.wav"), player="afplay")
+            alarm.modus = "fest"
+            alarm.feste_datei = "b.wav"
+            with patch("kuechenwaechter.shutil.which", return_value="/usr/bin/afplay"):
+                naechste, _ = alarm._naechste_nach_ende(ordner / "a.wav")
+                self.assertEqual(naechste.name, "b.wav")
+                self.assertIsNone(alarm._naechste_nach_ende(ordner / "b.wav"))
 
     @patch("kuechenwaechter.subprocess.Popen")
     @patch("kuechenwaechter.shutil.which", return_value="/usr/bin/afplay")
@@ -361,7 +381,7 @@ class AudioAlarmTest(unittest.TestCase):
         prozess.poll.return_value = 0
         popen.return_value = prozess
         alarm = self.audio(player="afplay")
-        alarm.rotation = True
+        alarm.modus = "rotation"
         with patch.object(alarm, "_alarm_waehlen", wraps=alarm._alarm_waehlen) as waehlen:
             alarm.daueralarm_starten(Path("upload.mp3"))
             time.sleep(0.3)
@@ -420,6 +440,35 @@ class LcdTest(unittest.TestCase):
                 for aufruf in bus.write_byte.call_args_list
             )
         )
+
+
+class TelegramBenachrichtigungTest(unittest.TestCase):
+    def test_alarmstart_und_ende_werden_gemeldet(self):
+        class Stopp:
+            def __init__(self):
+                self.runden = 0
+
+            def is_set(self):
+                return self.runden >= 5
+
+            def wait(self, _intervall):
+                self.runden += 1
+
+        cfg = Konfiguration(alarm_nach_sekunden=2, abfrageintervall_sekunden=2)
+        shelly = Mock()
+        shelly.lese_leistung.side_effect = [1500, 1500, 3]
+        audio = Mock()
+        audio.aktuelle_datei = Path("audio/alarm/piep.mp3")
+        telegram = Mock()
+        telegram.befehle = __import__("queue").Queue()
+        with patch("kuechenwaechter.time.monotonic", side_effect=[0, 1, 2, 3, 4]):
+            ueberwachung(cfg, shelly, audio, Stopp(), None, telegram)
+        meldungen = [c.args[0] for c in telegram.benachrichtigen.call_args_list]
+        self.assertEqual(len(meldungen), 2)
+        self.assertIn("Alarm!", meldungen[0])
+        self.assertIn("1500.0 W", meldungen[0])
+        self.assertIn("piep.mp3", meldungen[0])
+        self.assertIn("Alarm beendet", meldungen[1])
 
 
 class LcdIntegrationTest(unittest.TestCase):

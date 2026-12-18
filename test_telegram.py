@@ -99,6 +99,7 @@ class TelegramBotTest(unittest.TestCase):
 
         bekannt = set(TelegramBot.AKTIONEN) | {
             "/start", "/hilfe", "/status", "/strom_aus", "/abbrechen", "/knoepfe", "/knoepfe_aus",
+            "/schwellenwert", "/alarmton_waehlen",
         }
         self.assertLessEqual(set(KNOPF_BEFEHLE.values()), bekannt)
         self.assertLessEqual({f"/{b}" for b, _ in MENUE_BEFEHLE}, bekannt)
@@ -129,6 +130,41 @@ class TelegramBotTest(unittest.TestCase):
         bot._sendeschleife()
         markups = [c.args[1].get("reply_markup") for c in bot._api.call_args_list]
         self.assertEqual(markups, [BESTAETIGUNGSTASTATUR, HAUPTTASTATUR, None])
+
+    def test_schwellenwert_knopf_fragt_und_nimmt_zahl_an(self):
+        self.status.aktualisieren(schwellenwert=10.0)
+        self.bot._verarbeite_update(self.update("⚡ Schwellenwert"))
+        self.assertIn("10 W", self.bot.senden.call_args.args[1])
+        self.assertTrue(self.befehle.empty())
+        self.bot._verarbeite_update(self.update("abc"))
+        self.assertTrue(self.befehle.empty())
+        self.bot._verarbeite_update(self.update("12,5 W"))
+        befehl = self.befehle.get_nowait()
+        self.assertEqual((befehl.aktion, befehl.wert), ("schwellenwert", 12.5))
+        # Danach gelten Zahlen wieder nicht mehr als Schwellenwert.
+        self.bot._verarbeite_update(self.update("30"))
+        self.assertTrue(self.befehle.empty())
+
+    def test_schwellenwert_direkt_als_befehl(self):
+        self.bot._verarbeite_update(self.update("/schwellenwert 40"))
+        self.assertEqual(self.befehle.get_nowait().wert, 40.0)
+
+    def test_abbrechen_beendet_schwellenwert_eingabe(self):
+        self.bot._verarbeite_update(self.update("⚡ Schwellenwert"))
+        self.bot._verarbeite_update(self.update("✖️ Abbrechen"))
+        self.bot._verarbeite_update(self.update("30"))
+        self.assertTrue(self.befehle.empty())
+
+    def test_tonauswahl_knopf_setzt_festen_ton(self):
+        self.bot._verarbeite_update(self.update("🎵 Ton waehlen"))
+        self.assertEqual(self.befehle.get_nowait().aktion, "alarmton_liste")
+        self.bot._verarbeite_update(self.update("🎵 alarm.wav"))
+        befehl = self.befehle.get_nowait()
+        self.assertEqual((befehl.aktion, befehl.wert), ("alarmton_fest", "alarm.wav"))
+
+    def test_benachrichtigung_geht_an_alle_freigegebenen(self):
+        self.bot.benachrichtigen("Alarm!")
+        self.bot.senden.assert_called_once_with(42, "Alarm!")
 
     def test_strom_aus_benoetigt_bestaetigung(self):
         self.bot._verarbeite_update(self.update("/strom_aus"))
@@ -253,14 +289,76 @@ class TelegramSteuerungTest(unittest.TestCase):
             pfad = Path(verzeichnis) / "einstellungen.json"
             with patch("kuechenwaechter.EINSTELLUNGEN_DATEI", pfad):
                 self.verarbeiten("alarmton_rotation")
-                self.assertIs(self.audio.rotation, True)
+                self.assertEqual(self.audio.modus, "rotation")
                 self.assertEqual(self.status.snapshot()["alarmton_modus"], "rotation")
                 self.assertIn("rotierend", self.status.als_text())
                 self.assertEqual(json.loads(pfad.read_text())["alarmton_modus"], "rotation")
                 self.verarbeiten("alarmton_zufall")
-                self.assertIs(self.audio.rotation, False)
+                self.assertEqual(self.audio.modus, "zufall")
                 self.assertEqual(json.loads(pfad.read_text())["alarmton_modus"], "zufall")
                 self.assertIn("1x zufaellig", self.status.als_text())
+
+    def test_fester_alarmton_wird_gesetzt_und_gespeichert(self):
+        from unittest.mock import patch
+        import json
+
+        self.audio._alarmdateien.return_value = [Path("a.wav"), Path("b.mp3")]
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            pfad = Path(verzeichnis) / "einstellungen.json"
+            with patch("kuechenwaechter.EINSTELLUNGEN_DATEI", pfad):
+                self.telegram.befehle.put(BotBefehl("alarmton_fest", 99, 42, "b.mp3"))
+                telegram_befehle_verarbeiten(
+                    self.telegram, self.status, self.shelly, self.audio, self.logik
+                )
+                daten = json.loads(pfad.read_text())
+        self.assertEqual(self.audio.modus, "fest")
+        self.assertEqual(self.audio.feste_datei, "b.mp3")
+        self.assertEqual(daten, {"alarmton_modus": "fest", "alarmton_datei": "b.mp3"})
+        self.assertIn("fest: b.mp3", self.status.als_text())
+
+    def test_unbekannter_fester_alarmton_wird_abgelehnt(self):
+        self.audio._alarmdateien.return_value = [Path("a.wav")]
+        self.audio.modus = "zufall"
+        self.telegram.befehle.put(BotBefehl("alarmton_fest", 99, 42, "gibtsnicht.mp3"))
+        telegram_befehle_verarbeiten(
+            self.telegram, self.status, self.shelly, self.audio, self.logik
+        )
+        self.assertEqual(self.audio.modus, "zufall")
+        self.assertIn("nicht gefunden", self.telegram.senden.call_args.args[1])
+
+    def test_tonliste_wird_als_knoepfe_gesendet(self):
+        self.audio._alarmdateien.return_value = [Path("a.wav"), Path("b.mp3")]
+        self.verarbeiten("alarmton_liste")
+        knoepfe = [
+            k["text"] for zeile in self.telegram.senden.call_args.args[2]["keyboard"] for k in zeile
+        ]
+        self.assertEqual(knoepfe, ["🎵 a.wav", "🎵 b.mp3", "✖️ Abbrechen"])
+
+    def test_schwellenwert_wird_geaendert_und_gespeichert(self):
+        from unittest.mock import patch
+        import json
+
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            pfad = Path(verzeichnis) / "einstellungen.json"
+            with patch("kuechenwaechter.EINSTELLUNGEN_DATEI", pfad):
+                self.telegram.befehle.put(BotBefehl("schwellenwert", 99, 42, 25.5))
+                telegram_befehle_verarbeiten(
+                    self.telegram, self.status, self.shelly, self.audio, self.logik
+                )
+                self.assertEqual(json.loads(pfad.read_text())["schwellenwert_watt"], 25.5)
+        self.assertEqual(self.logik.schwellenwert_watt, 25.5)
+        self.assertIn("25.5 W", self.status.als_text())
+        self.assertFalse(self.logik.aktualisieren(20.0, 0.0))
+        self.assertIsNone(self.logik.ueber_schwelle_seit)
+
+    def test_ungueltiger_schwellenwert_wird_abgelehnt(self):
+        for wert in (0, -5, float("nan"), 1e9):
+            self.telegram.befehle.put(BotBefehl("schwellenwert", 99, 42, wert))
+            telegram_befehle_verarbeiten(
+                self.telegram, self.status, self.shelly, self.audio, self.logik
+            )
+            self.assertIn("Ungueltig", self.telegram.senden.call_args.args[1])
+        self.assertEqual(self.logik.schwellenwert_watt, 10.0)
 
     def test_loop_spielt_hochgeladene_datei(self):
         with tempfile.TemporaryDirectory() as verzeichnis:
