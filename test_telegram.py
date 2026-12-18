@@ -82,6 +82,12 @@ class TelegramBotTest(unittest.TestCase):
         befehl = self.befehle.get_nowait()
         self.assertEqual(befehl, BotBefehl("alarm_an", 99, 42))
 
+    def test_alarmton_befehle_werden_in_warteschlange_gelegt(self):
+        self.bot._verarbeite_update(self.update("/alarmton_rotation"))
+        self.assertEqual(self.befehle.get_nowait().aktion, "alarmton_rotation")
+        self.bot._verarbeite_update(self.update("/alarmton_zufall"))
+        self.assertEqual(self.befehle.get_nowait().aktion, "alarmton_zufall")
+
     def test_strom_aus_benoetigt_bestaetigung(self):
         self.bot._verarbeite_update(self.update("/strom_aus"))
         self.assertTrue(self.befehle.empty())
@@ -196,6 +202,23 @@ class TelegramSteuerungTest(unittest.TestCase):
         self.assertFalse(self.status.snapshot()["alarmton_aktiv"])
         self.assertFalse(self.status.snapshot()["alarm_aktiv"])
         self.assertTrue(self.status.snapshot()["ueberwachung_aktiv"])
+
+    def test_alarmton_modus_wird_umgeschaltet_und_gespeichert(self):
+        from unittest.mock import patch
+        import json
+
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            pfad = Path(verzeichnis) / "einstellungen.json"
+            with patch("kuechenwaechter.EINSTELLUNGEN_DATEI", pfad):
+                self.verarbeiten("alarmton_rotation")
+                self.assertIs(self.audio.rotation, True)
+                self.assertEqual(self.status.snapshot()["alarmton_modus"], "rotation")
+                self.assertIn("rotierend", self.status.als_text())
+                self.assertEqual(json.loads(pfad.read_text())["alarmton_modus"], "rotation")
+                self.verarbeiten("alarmton_zufall")
+                self.assertIs(self.audio.rotation, False)
+                self.assertEqual(json.loads(pfad.read_text())["alarmton_modus"], "zufall")
+                self.assertIn("1x zufaellig", self.status.als_text())
 
     def test_loop_spielt_hochgeladene_datei(self):
         with tempfile.TemporaryDirectory() as verzeichnis:

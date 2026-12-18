@@ -17,8 +17,10 @@ from audio_formate import AUDIO_ENDUNGEN, AUDIO_FORMATE, AudioFormatFehler, audi
 PROTOKOLL = logging.getLogger("kuechenwaechter.telegram")
 HILFE = f"""Verfuegbare Befehle:
 /status - aktuelle Werte
-/alarm_an - zufaelligen Alarmton wiederholt abspielen
+/alarm_an - Alarmton wiederholt abspielen
 /alarm_aus - Alarmton stoppen
+/alarmton_zufall - je Alarm einmal zufaellig waehlen
+/alarmton_rotation - nach jedem Dateiende naechster Ton
 /strom_an - Shelly einschalten
 /strom_aus - Ausschaltung vorbereiten
 /strom_aus_bestaetigen - Shelly wirklich ausschalten
@@ -113,6 +115,7 @@ class Betriebsstatus:
             "alarmton_aktiv": False,
             "messfehler": None,
             "loop_aktiv": False,
+            "alarmton_modus": "zufall",
             "audio_vorhanden": False,
         }
 
@@ -139,6 +142,8 @@ class Betriebsstatus:
             f"Leistung: {leistung_text}",
             f"Shelly-Ausgang: {an_aus(werte['shelly_ausgang'])}",
             f"Alarmton: {'aktiv' if werte['alarm_aktiv'] or werte['alarmton_aktiv'] else 'aus'}",
+            "Alarmton-Auswahl: "
+            + ("rotierend" if werte["alarmton_modus"] == "rotation" else "1x zufaellig je Alarm"),
             f"Loop: {an_aus(werte['loop_aktiv'], 'aus')}",
             f"Audiodatei: {'vorhanden' if werte['audio_vorhanden'] else 'keine'}",
         ]
@@ -151,6 +156,8 @@ class TelegramBot:
     AKTIONEN = {
         "/alarm_an": "alarm_an",
         "/alarm_aus": "alarm_aus",
+        "/alarmton_zufall": "alarmton_zufall",
+        "/alarmton_rotation": "alarmton_rotation",
         "/strom_an": "strom_an",
         "/strom_aus_bestaetigen": "strom_aus",
         "/abspielen": "abspielen",

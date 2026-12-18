@@ -2,6 +2,7 @@ import io
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -317,6 +318,56 @@ class AudioAlarmTest(unittest.TestCase):
             ):
                 AudioAlarm(ordner, Path("alarm_ende.wav"), player="aplay").abspielen()
             self.assertEqual(popen.call_args.args[0][-1], str(gut))
+
+    def _dauerlauf(self, rotation, laeufe=5):
+        """Spielt Daueralarm mit sofort endenden Prozessen; liefert gespielte Dateien."""
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            ordner = Path(verzeichnis)
+            for name in ("a.wav", "b.wav", "c.wav"):
+                (ordner / name).write_bytes(b"x")
+            gespielt = []
+            fertig = threading.Event()
+
+            def start(befehl, **kwargs):
+                gespielt.append(Path(befehl[-1]).name)
+                if len(gespielt) >= laeufe:
+                    fertig.set()
+                prozess = Mock()
+                prozess.poll.return_value = 0
+                return prozess
+
+            alarm = AudioAlarm(ordner, Path("alarm_ende.wav"), player="afplay")
+            alarm.rotation = rotation
+            with patch("kuechenwaechter.shutil.which", return_value="/usr/bin/afplay"), patch(
+                "kuechenwaechter.subprocess.Popen", side_effect=start
+            ), patch("kuechenwaechter.random.choice", side_effect=lambda d: d[1]):
+                alarm.daueralarm_starten()
+                self.assertTrue(fertig.wait(timeout=2))
+                alarm.daueralarm_stoppen()
+            return gespielt[:laeufe]
+
+    def test_daueralarm_rotiert_nach_jedem_dateiende(self):
+        self.assertEqual(
+            self._dauerlauf(rotation=True), ["b.wav", "c.wav", "a.wav", "b.wav", "c.wav"]
+        )
+
+    def test_daueralarm_ohne_rotation_wiederholt_denselben_ton(self):
+        self.assertEqual(self._dauerlauf(rotation=False), ["b.wav"] * 5)
+
+    @patch("kuechenwaechter.subprocess.Popen")
+    @patch("kuechenwaechter.shutil.which", return_value="/usr/bin/afplay")
+    def test_rotation_gilt_nicht_fuer_hochgeladene_loop_datei(self, _which, popen):
+        prozess = Mock()
+        prozess.poll.return_value = 0
+        popen.return_value = prozess
+        alarm = self.audio(player="afplay")
+        alarm.rotation = True
+        with patch.object(alarm, "_alarm_waehlen", wraps=alarm._alarm_waehlen) as waehlen:
+            alarm.daueralarm_starten(Path("upload.mp3"))
+            time.sleep(0.3)
+            alarm.daueralarm_stoppen()
+        waehlen.assert_called_once_with(Path("upload.mp3"))
+        self.assertTrue(all(c.args[0][-1] == "upload.mp3" for c in popen.call_args_list))
 
     def test_alarmverzeichnis_ohne_wav_wird_gemeldet(self):
         with tempfile.TemporaryDirectory() as verzeichnis:

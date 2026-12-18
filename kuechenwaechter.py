@@ -32,6 +32,8 @@ from telegram_bot import (
 
 
 BASISVERZEICHNIS = Path(__file__).resolve().parent
+EINSTELLUNGEN_DATEI = BASISVERZEICHNIS / "einstellungen.json"
+ALARMTON_MODI = ("zufall", "rotation")
 PROTOKOLL = logging.getLogger("kuechenwaechter")
 
 
@@ -304,6 +306,10 @@ class AudioAlarm:
         self._sperre = threading.Lock()
         self._daueraktiv = False
         self._dauerbefehl: list = []
+        self._dauerdatei: Optional[Path] = None
+        self._dauer_alarmmodus = False
+        # False: ein zufaelliger Ton je Alarm; True: nach jedem Dateiende der naechste.
+        self.rotation = False
         self._prozess = None
         self._thread = None
         self._einmal_prozesse = set()
@@ -383,28 +389,35 @@ class AudioAlarm:
             raise Audiofehler(f"Audiodatei fehlt: {self.datei}")
         return [self.datei]
 
-    def _alarm_befehl(self, datei: Optional[Path] = None) -> list:
-        """Baut den Befehl fuer die angegebene oder eine zufaellige Alarmdatei.
+    def _alarm_waehlen(
+        self, datei: Optional[Path] = None, nach: Optional[Path] = None
+    ) -> tuple:
+        """Liefert (Datei, Befehl) fuer die angegebene Datei oder einen Alarmton.
 
-        Ist die zufaellig gewaehlte Datei nicht abspielbar, wird eine andere
-        versucht, damit der Alarm nicht stumm bleibt.
+        Ohne ``nach`` wird zufaellig gewaehlt, mit ``nach`` der im Verzeichnis
+        folgende Ton (rotierend). Nicht abspielbare Dateien werden
+        uebersprungen, damit der Alarm nicht stumm bleibt.
         """
         if datei is not None:
-            return self._befehl(datei)
+            return datei, self._befehl(datei)
         kandidaten = self._alarmdateien()
-        erste = random.choice(kandidaten)
-        reihenfolge = [erste] + [d for d in kandidaten if d != erste]
+        if nach in kandidaten:
+            index = kandidaten.index(nach) + 1
+            reihenfolge = kandidaten[index:] + kandidaten[:index]
+        else:
+            erste = random.choice(kandidaten)
+            reihenfolge = [erste] + [d for d in kandidaten if d != erste]
         letzter_fehler = None
         for kandidat in reihenfolge:
             try:
-                return self._befehl(kandidat)
+                return kandidat, self._befehl(kandidat)
             except Audiofehler as fehler:
                 PROTOKOLL.warning("Alarmton %s uebersprungen: %s", kandidat.name, fehler)
                 letzter_fehler = fehler
         raise Audiofehler(f"Kein Alarmton abspielbar: {letzter_fehler}")
 
     def abspielen(self, datei: Optional[Path] = None):
-        befehl = self._alarm_befehl(datei)
+        _datei, befehl = self._alarm_waehlen(datei)
         prozess = self._starte(befehl)
         with self._sperre:
             self._einmal_prozesse.add(prozess)
@@ -418,11 +431,13 @@ class AudioAlarm:
             if self._daueraktiv:
                 return
         # Ausserhalb der Sperre, da eine ffmpeg-Umwandlung etwas dauern kann.
-        befehl = self._alarm_befehl(datei)
+        gewaehlt, befehl = self._alarm_waehlen(datei)
         with self._sperre:
             if self._daueraktiv:
                 return
             self._dauerbefehl = befehl
+            self._dauerdatei = gewaehlt
+            self._dauer_alarmmodus = datei is None
             self._daueraktiv = True
             self._thread = threading.Thread(
                 target=self._dauerschleife,
@@ -458,6 +473,21 @@ class AudioAlarm:
             with self._sperre:
                 if self._daueraktiv and prozess.poll() is None:
                     prozess.terminate()
+                rotieren = (
+                    self._daueraktiv and self._dauer_alarmmodus and self.rotation
+                )
+                aktuell = self._dauerdatei
+
+            if rotieren:
+                # Ausserhalb der Sperre: eine neue Datei muss evtl. umgewandelt werden.
+                try:
+                    naechste, befehl = self._alarm_waehlen(nach=aktuell)
+                except Audiofehler as fehler:
+                    PROTOKOLL.error("Rotation: %s", fehler)
+                else:
+                    with self._sperre:
+                        self._dauerdatei = naechste
+                        self._dauerbefehl = befehl
 
         with self._sperre:
             self._prozess = None
@@ -496,6 +526,26 @@ class AudioAlarm:
                         prozess.kill()
                     except OSError:
                         pass
+
+
+def einstellungen_laden(pfad: Optional[Path] = None) -> Dict[str, Any]:
+    """Liest per Telegram geaenderte Einstellungen; Fehler ergeben Standardwerte."""
+    try:
+        daten = json.loads((pfad or EINSTELLUNGEN_DATEI).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as fehler:
+        if not isinstance(fehler, FileNotFoundError):
+            PROTOKOLL.warning("Einstellungen nicht lesbar: %s", fehler)
+        return {}
+    return daten if isinstance(daten, dict) else {}
+
+
+def einstellung_speichern(schluessel: str, wert: Any, pfad: Optional[Path] = None) -> None:
+    pfad = pfad or EINSTELLUNGEN_DATEI
+    daten = einstellungen_laden(pfad)
+    daten[schluessel] = wert
+    temporaer = pfad.with_suffix(".tmp")
+    temporaer.write_text(json.dumps(daten, indent=2) + "\n", encoding="utf-8")
+    temporaer.replace(pfad)
 
 
 def alarm_pfad(cfg: Konfiguration) -> Path:
@@ -545,6 +595,21 @@ def telegram_befehle_verarbeiten(
                 loop = befehl.aktion == "loop_an"
                 status.aktualisieren(loop_aktiv=loop)
                 antwort = f"Loop {'eingeschaltet' if loop else 'ausgeschaltet'}; gilt bei der naechsten Wiedergabe."
+            elif befehl.aktion in ("alarmton_zufall", "alarmton_rotation"):
+                modus = befehl.aktion.split("_", 1)[1]
+                audio.rotation = modus == "rotation"
+                status.aktualisieren(alarmton_modus=modus)
+                try:
+                    einstellung_speichern("alarmton_modus", modus)
+                    gespeichert = ""
+                except OSError as fehler:
+                    PROTOKOLL.error("Einstellung nicht gespeichert: %s", fehler)
+                    gespeichert = " Achtung: konnte nicht gespeichert werden und gilt nur bis zum Neustart."
+                if audio.rotation:
+                    antwort = "Alarmton rotiert: Nach jedem Dateiende folgt der naechste Ton aus audio/alarm/."
+                else:
+                    antwort = "Alarmton fest: Je Alarm wird einmal zufaellig ein Ton gewaehlt und wiederholt."
+                antwort += " Gilt sofort, auch fuer einen laufenden Alarm." + gespeichert
             elif befehl.aktion == "abspielen":
                 if logik.alarm_aktiv or status.snapshot()["alarmton_aktiv"]:
                     antwort = "Waehrend eines Alarms ist keine andere Wiedergabe moeglich."
@@ -806,7 +871,12 @@ def main() -> int:
         signal.signal(signal.SIGTERM, stoppen)
         signal.signal(signal.SIGINT, stoppen)
 
+        modus = einstellungen_laden().get("alarmton_modus", "zufall")
+        if modus not in ALARMTON_MODI:
+            modus = "zufall"
+        audio.rotation = modus == "rotation"
         status = Betriebsstatus()
+        status.aktualisieren(alarmton_modus=modus)
         telegram = None
         try:
             telegram_cfg = TelegramKonfiguration.laden(

@@ -138,7 +138,7 @@ Beispiel:
 | `lcd_i2c_bus` | I²C-Bus des Raspberry Pi, beim Pi 4 normalerweise `1` |
 | `lcd_i2c_adresse` | Vom Scanner ermittelte Adresse, häufig `"0x27"` oder `"0x3F"` |
 
-Mit `"alarm_datei": "audio/alarm"` werden alle Audiodateien aus `audio/alarm/` berücksichtigt (WAV, MP3, AAC, M4A/MP4, OGG, OPUS, FLAC, WMA und AIFF). Jeder neue automatische Alarm und jeder Aufruf von `/alarm_an` wählt zufällig eine Datei aus. Während einer Dauerwiedergabe bleibt die Auswahl gleich; beim nächsten Alarm wird erneut gewählt. Weitere Alarmtöne werden einfach in diesem Verzeichnis abgelegt. Ein Neustart ist dafür nicht erforderlich.
+Mit `"alarm_datei": "audio/alarm"` werden alle Audiodateien aus `audio/alarm/` berücksichtigt (WAV, MP3, AAC, M4A/MP4, OGG, OPUS, FLAC, WMA und AIFF). Jeder neue automatische Alarm und jeder Aufruf von `/alarm_an` wählt zufällig eine Datei aus. Standardmäßig bleibt diese Auswahl während der Dauerwiedergabe gleich. Mit `/alarmton_rotation` wechselt der Alarm nach jedem Dateiende zum nächsten Ton (alphabetisch, am Ende wieder von vorn); `/alarmton_zufall` stellt das Standardverhalten wieder her. Die Umschaltung gilt sofort, auch für einen laufenden Alarm, und wird in `einstellungen.json` gespeichert, damit sie einen Neustart übersteht. Für die Loop-Wiedergabe hochgeladener Dateien gilt die Rotation nicht. Weitere Alarmtöne werden einfach in diesem Verzeichnis abgelegt. Ein Neustart ist dafür nicht erforderlich.
 
 `mpv` spielt alle Formate direkt ab. Bei `"audio_player": "aplay"` wandelt `ffmpeg` Nicht-WAV-Dateien einmalig in eine PCM-WAV um und legt sie in `~/.cache/kuechenwaechter/wav/` ab. Beim Programmstart werden die Alarmtöne vorab umgewandelt, damit der Alarm ohne Verzögerung startet. Eine nicht lesbare Datei wird übersprungen und im Protokoll gemeldet; dann wird ein anderer Alarmton gewählt.
 
@@ -233,7 +233,9 @@ Befehle:
 | Befehl | Funktion |
 |---|---|
 | `/status` | Leistung, Shelly-Ausgang, Überwachung, Alarmton, Loop und Audiodatei |
-| `/alarm_an` | Zufällige Audiodatei aus `audio/alarm/` wiederholt abspielen |
+| `/alarm_an` | Alarmton aus `audio/alarm/` wiederholt abspielen |
+| `/alarmton_zufall` | Je Alarm einmal zufällig einen Ton wählen und wiederholen (Standard) |
+| `/alarmton_rotation` | Mit zufälligem Ton beginnen, nach jedem Dateiende zum nächsten Ton im Verzeichnis wechseln |
 | `/alarm_aus` | Alarmton stoppen; die Leistungsüberwachung bleibt eingeschaltet |
 | `/strom_an` | Shelly-Ausgang einschalten |
 | `/strom_aus` | Hinweis auf die erforderliche Bestätigung anzeigen |
