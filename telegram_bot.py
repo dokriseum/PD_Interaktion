@@ -1,4 +1,4 @@
-"""Optionaler Telegram-Bot fuer den lokalen Kuechenwaechter."""
+"""Optionaler Telegram-Bot mit Fernsteuerung und Audio-Upload."""
 
 import json
 import logging
@@ -6,27 +6,29 @@ import math
 import queue
 import threading
 import urllib.request
-import wave
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.error import URLError
 
+from audio_formate import AUDIO_ENDUNGEN, AUDIO_FORMATE, AudioFormatFehler, audiodauer
+
 
 PROTOKOLL = logging.getLogger("kuechenwaechter.telegram")
-HILFE = """Verfuegbare Befehle:
+HILFE = f"""Verfuegbare Befehle:
 /status - aktuelle Werte
-/alarm_an - Alarmton wiederholt abspielen
+/alarm_an - zufaelligen Alarmton wiederholt abspielen
 /alarm_aus - Alarmton stoppen
 /strom_an - Shelly einschalten
 /strom_aus - Ausschaltung vorbereiten
 /strom_aus_bestaetigen - Shelly wirklich ausschalten
-/abspielen - hochgeladene WAV-Datei abspielen
+/abspielen - hochgeladene Audiodatei abspielen
 /loop_an - Wiedergabe wiederholen
 /loop_aus - Wiederholung ausschalten
 /wiedergabe_stop - Wiedergabe beenden
 
-Eine WAV-Datei als Dokument senden, um sie zu speichern."""
+Eine Audiodatei als Dokument senden, um sie zu speichern.
+Formate: {AUDIO_FORMATE}."""
 
 
 class TelegramFehler(RuntimeError):
@@ -169,7 +171,15 @@ class TelegramBot:
         self.befehle = befehle
         self.status = status
         self.upload_verzeichnis = upload_verzeichnis
-        self.audio_datei = upload_verzeichnis / "letzte.wav"
+        vorhandene_dateien = sorted(upload_verzeichnis.glob("letzte.*"))
+        self.audio_datei = next(
+            (
+                pfad
+                for pfad in vorhandene_dateien
+                if pfad.suffix.lower() in AUDIO_ENDUNGEN
+            ),
+            upload_verzeichnis / "letzte.wav",
+        )
         self._oeffner = oeffner or urllib.request.urlopen
         self._stopp = threading.Event()
         self._ausgaenge: queue.Queue = queue.Queue()
@@ -272,8 +282,12 @@ class TelegramBot:
     def _audio_empfangen(self, nachricht: dict, chat_id: int) -> None:
         information = nachricht.get("document") or nachricht.get("audio") or {}
         name = str(information.get("file_name", ""))
-        if not name.lower().endswith(".wav"):
-            self.senden(chat_id, "Bitte eine WAV-Datei als Dokument senden.")
+        endung = Path(name).suffix.lower()
+        if endung not in AUDIO_ENDUNGEN:
+            self.senden(
+                chat_id,
+                f"Nicht unterstuetztes Dateiformat. Erlaubt: {AUDIO_FORMATE}.",
+            )
             return
         groesse = information.get("file_size")
         if isinstance(groesse, int) and groesse > self.konfiguration.max_audio_bytes:
@@ -286,20 +300,26 @@ class TelegramBot:
         try:
             informationen = self._api("getFile", {"file_id": datei_id})
             dateipfad = informationen["file_path"]
-            self._datei_herunterladen(dateipfad)
+            self._datei_herunterladen(dateipfad, endung)
             self.status.aktualisieren(audio_vorhanden=True)
-            self.senden(chat_id, "WAV-Datei gespeichert. Wiedergabe mit /abspielen.")
-        except (TelegramFehler, OSError, KeyError, wave.Error) as fehler:
-            self.audio_datei.with_suffix(".tmp").unlink(missing_ok=True)
+            self.senden(
+                chat_id,
+                f"Audiodatei ({endung[1:].upper()}) gespeichert. Wiedergabe mit /abspielen.",
+            )
+        except (TelegramFehler, OSError, KeyError, AudioFormatFehler) as fehler:
+            self._temporaer().unlink(missing_ok=True)
             PROTOKOLL.error("Telegram-Audio: %s", fehler)
             self.senden(chat_id, f"Audiodatei abgelehnt: {fehler}")
 
-    def _datei_herunterladen(self, dateipfad: str) -> None:
+    def _temporaer(self) -> Path:
+        return self.upload_verzeichnis / "upload.tmp"
+
+    def _datei_herunterladen(self, dateipfad: str, endung: str = ".wav") -> None:
         self.upload_verzeichnis.mkdir(mode=0o700, parents=True, exist_ok=True)
         anfrage = urllib.request.Request(
             f"https://api.telegram.org/file/bot{self.konfiguration.bot_token}/{dateipfad}"
         )
-        temporaer = self.audio_datei.with_suffix(".tmp")
+        temporaer = self._temporaer()
         try:
             with self._oeffner(anfrage, timeout=20) as antwort, temporaer.open("wb") as ziel:
                 gesamt = 0
@@ -313,18 +333,17 @@ class TelegramBot:
                     ziel.write(block)
         except (URLError, TimeoutError, OSError) as fehler:
             raise TelegramFehler(f"Audio-Download fehlgeschlagen: {fehler}") from fehler
-        self._wav_pruefen(temporaer)
-        temporaer.replace(self.audio_datei)
+        self._audio_pruefen(temporaer)
+        ziel = self.upload_verzeichnis / f"letzte{endung}"
+        temporaer.replace(ziel)
+        for alt in self.upload_verzeichnis.glob("letzte.*"):
+            if alt != ziel:
+                alt.unlink(missing_ok=True)
+        self.audio_datei = ziel
 
-    def _wav_pruefen(self, pfad: Path) -> None:
-        try:
-            with wave.open(str(pfad), "rb") as audio:
-                if audio.getcomptype() != "NONE":
-                    raise wave.Error("Nur unkomprimierte PCM-WAV-Dateien werden unterstuetzt.")
-                if audio.getnchannels() not in (1, 2) or audio.getframerate() <= 0:
-                    raise wave.Error("Ungueltige WAV-Parameter.")
-                dauer = audio.getnframes() / audio.getframerate()
-                if dauer <= 0 or dauer > self.konfiguration.max_audio_sekunden:
-                    raise wave.Error("Die WAV-Datei ist leer oder zu lang.")
-        except (wave.Error, EOFError) as fehler:
-            raise wave.Error(f"Ungueltige WAV-Datei: {fehler}") from fehler
+    def _audio_pruefen(self, pfad: Path) -> None:
+        dauer = audiodauer(pfad)
+        if dauer <= 0 or dauer > self.konfiguration.max_audio_sekunden:
+            raise AudioFormatFehler(
+                f"Die Audiodatei ist leer oder laenger als {self.konfiguration.max_audio_sekunden:g} Sekunden."
+            )

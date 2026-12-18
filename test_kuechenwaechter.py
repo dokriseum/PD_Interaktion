@@ -82,6 +82,7 @@ class KonfigurationTest(unittest.TestCase):
         cfg = Konfiguration()
         self.assertEqual(cfg.shelly_url, "http://192.168.33.1")
         self.assertEqual(cfg.alarm_nach_sekunden, 60)
+        self.assertEqual(cfg.alarm_datei, "audio/alarm")
         self.assertEqual(cfg.alarm_ende_datei, "alarm_ende.wav")
 
     def test_unbekannter_schluessel_wird_abgelehnt(self):
@@ -165,7 +166,7 @@ class AudioAlarmTest(unittest.TestCase):
     @staticmethod
     def audio(player="auto", geraet=""):
         return AudioAlarm(
-            Path("alarm.wav"),
+            Path("audio/alarm/alarm.wav"),
             Path("alarm_ende.wav"),
             player=player,
             geraet=geraet,
@@ -197,7 +198,7 @@ class AudioAlarmTest(unittest.TestCase):
                 "/usr/bin/aplay",
                 "-D",
                 "plughw:CARD=Headphones,DEV=0",
-                "alarm.wav",
+                "audio/alarm/alarm.wav",
             ],
         )
 
@@ -232,6 +233,100 @@ class AudioAlarmTest(unittest.TestCase):
         alarm.daueralarm_stoppen()
         prozess.terminate.assert_called()
         self.assertFalse(alarm._daueraktiv)
+
+    @patch("kuechenwaechter.subprocess.Popen")
+    @patch("kuechenwaechter.shutil.which", return_value="/usr/bin/afplay")
+    def test_daueralarm_waehlt_zufaellige_wav_aus_verzeichnis(self, _which, popen):
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            alarmverzeichnis = Path(verzeichnis) / "alarm"
+            alarmverzeichnis.mkdir()
+            erste = alarmverzeichnis / "01.wav"
+            zweite = alarmverzeichnis / "02.wav"
+            erste.write_bytes(b"erste")
+            zweite.write_bytes(b"zweite")
+            (alarmverzeichnis / "hinweis.txt").write_text("ignoriert", encoding="utf-8")
+            gestartet = threading.Event()
+            prozess = Mock()
+            prozess.poll.return_value = None
+
+            def start(*args, **kwargs):
+                gestartet.set()
+                return prozess
+
+            popen.side_effect = start
+            alarm = AudioAlarm(
+                alarmverzeichnis,
+                Path("alarm_ende.wav"),
+                player="afplay",
+            )
+            with patch(
+                "kuechenwaechter.random.choice",
+                side_effect=lambda dateien: dateien[-1],
+            ) as auswahl:
+                alarm.daueralarm_starten()
+                self.assertTrue(gestartet.wait(timeout=1))
+            alarm.daueralarm_stoppen()
+
+            self.assertEqual(auswahl.call_args.args[0], [erste, zweite])
+            self.assertEqual(popen.call_args.args[0][-1], str(zweite))
+
+    @patch("kuechenwaechter.subprocess.Popen")
+    @patch("kuechenwaechter.shutil.which", return_value="/usr/bin/aplay")
+    def test_aplay_spielt_mp3_ueber_umgewandelte_wav(self, _which, popen):
+        with patch(
+            "kuechenwaechter.als_pcm_wav",
+            return_value=Path("/cache/ton-abc.wav"),
+        ) as umwandeln:
+            AudioAlarm(
+                Path("audio/alarm"), Path("alarm_ende.wav"), player="aplay"
+            ).abspielen(Path("ton.mp3"))
+        umwandeln.assert_called_once_with(Path("ton.mp3"))
+        self.assertEqual(
+            popen.call_args.args[0], ["/usr/bin/aplay", "/cache/ton-abc.wav"]
+        )
+
+    @patch("kuechenwaechter.subprocess.Popen")
+    @patch("kuechenwaechter.shutil.which", return_value="/usr/bin/mpv")
+    def test_mpv_spielt_mp3_direkt(self, _which, popen):
+        with patch("kuechenwaechter.als_pcm_wav") as umwandeln:
+            AudioAlarm(
+                Path("audio/alarm"), Path("alarm_ende.wav"), player="mpv"
+            ).abspielen(Path("ton.mp3"))
+        umwandeln.assert_not_called()
+        self.assertEqual(popen.call_args.args[0][-1], "ton.mp3")
+
+    @patch("kuechenwaechter.subprocess.Popen")
+    @patch("kuechenwaechter.shutil.which", return_value="/usr/bin/aplay")
+    def test_defekter_alarmton_wird_uebersprungen(self, _which, popen):
+        from audio_formate import AudioFormatFehler
+
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            ordner = Path(verzeichnis)
+            defekt = ordner / "a.mp3"
+            gut = ordner / "b.wav"
+            defekt.write_bytes(b"x")
+            gut.write_bytes(b"y")
+
+            def umwandeln(pfad):
+                if pfad == defekt:
+                    raise AudioFormatFehler("kaputt")
+                return pfad
+
+            with patch("kuechenwaechter.als_pcm_wav", side_effect=umwandeln), patch(
+                "kuechenwaechter.random.choice", side_effect=lambda d: d[0]
+            ):
+                AudioAlarm(ordner, Path("alarm_ende.wav"), player="aplay").abspielen()
+            self.assertEqual(popen.call_args.args[0][-1], str(gut))
+
+    def test_alarmverzeichnis_ohne_wav_wird_gemeldet(self):
+        with tempfile.TemporaryDirectory() as verzeichnis:
+            alarm = AudioAlarm(
+                Path(verzeichnis),
+                Path("alarm_ende.wav"),
+                player="afplay",
+            )
+            with self.assertRaises(Audiofehler):
+                alarm.abspielen()
 
 
 class LcdTest(unittest.TestCase):

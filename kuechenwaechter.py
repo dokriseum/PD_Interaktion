@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import queue
+import random
 import shutil
 import signal
 import subprocess
@@ -20,6 +21,7 @@ from typing import Any, Dict, Optional
 from urllib.error import URLError
 from urllib.parse import urlparse
 
+from audio_formate import AUDIO_ENDUNGEN, AudioFormatFehler, als_pcm_wav
 from lcd import Lcd2004, LcdFehler, anzeige_zeilen
 from telegram_bot import (
     Betriebsstatus,
@@ -52,7 +54,7 @@ class Konfiguration:
     alarm_nach_sekunden: float = 60.0
     abfrageintervall_sekunden: float = 2.0
     http_timeout_sekunden: float = 3.0
-    alarm_datei: str = "alarm.wav"
+    alarm_datei: str = "audio/alarm"
     alarm_ende_datei: str = "alarm_ende.wav"
     audio_player: str = "auto"
     audio_geraet: str = ""
@@ -301,7 +303,7 @@ class AudioAlarm:
         self.geraet = geraet
         self._sperre = threading.Lock()
         self._daueraktiv = False
-        self._dauerdatei = self.datei
+        self._dauerbefehl: list = []
         self._prozess = None
         self._thread = None
         self._einmal_prozesse = set()
@@ -323,6 +325,10 @@ class AudioAlarm:
                 befehl.append(f"--audio-device={self.geraet}")
             return befehl + ["--", str(datei)]
         if player == "aplay":
+            try:
+                datei = als_pcm_wav(datei)
+            except AudioFormatFehler as fehler:
+                raise Audiofehler(str(fehler)) from fehler
             befehl = [programm]
             if self.geraet:
                 befehl += ["-D", self.geraet]
@@ -330,13 +336,23 @@ class AudioAlarm:
         return [programm, str(datei)]
 
     def pruefen(self) -> None:
-        for datei in (self.datei, self.ende_datei):
-            if not datei.is_file():
-                raise Audiofehler(f"Audiodatei fehlt: {datei}")
-        self._befehl(self.datei)
+        """Prueft Player und Dateien; bei aplay werden Umwandlungen vorab erstellt."""
+        if not self.ende_datei.is_file():
+            raise Audiofehler(f"Audiodatei fehlt: {self.ende_datei}")
+        self._befehl(self.ende_datei)
+        fehlerhaft = []
+        alarmdateien = self._alarmdateien()
+        for datei in alarmdateien:
+            try:
+                self._befehl(datei)
+            except Audiofehler as fehler:
+                fehlerhaft.append(datei)
+                PROTOKOLL.warning("Alarmton %s nicht nutzbar: %s", datei.name, fehler)
+        if len(fehlerhaft) == len(alarmdateien):
+            raise Audiofehler("Keiner der Alarmtoene ist abspielbar.")
 
     @staticmethod
-    def _starte(datei: Path, befehl: list):
+    def _starte(befehl: list):
         try:
             return subprocess.Popen(
                 befehl,
@@ -346,21 +362,67 @@ class AudioAlarm:
         except OSError as fehler:
             raise Audiofehler(f"Audiowiedergabe konnte nicht starten: {fehler}") from fehler
 
+    def _alarmdateien(self) -> list:
+        if self.datei.is_dir():
+            try:
+                dateien = sorted(
+                    pfad
+                    for pfad in self.datei.iterdir()
+                    if pfad.is_file() and pfad.suffix.lower() in AUDIO_ENDUNGEN
+                )
+            except OSError as fehler:
+                raise Audiofehler(
+                    f"Alarmverzeichnis kann nicht gelesen werden: {fehler}"
+                ) from fehler
+            if not dateien:
+                raise Audiofehler(
+                    f"Keine unterstuetzten Audiodateien im Alarmverzeichnis gefunden: {self.datei}"
+                )
+            return dateien
+        if not self.datei.is_file():
+            raise Audiofehler(f"Audiodatei fehlt: {self.datei}")
+        return [self.datei]
+
+    def _alarm_befehl(self, datei: Optional[Path] = None) -> list:
+        """Baut den Befehl fuer die angegebene oder eine zufaellige Alarmdatei.
+
+        Ist die zufaellig gewaehlte Datei nicht abspielbar, wird eine andere
+        versucht, damit der Alarm nicht stumm bleibt.
+        """
+        if datei is not None:
+            return self._befehl(datei)
+        kandidaten = self._alarmdateien()
+        erste = random.choice(kandidaten)
+        reihenfolge = [erste] + [d for d in kandidaten if d != erste]
+        letzter_fehler = None
+        for kandidat in reihenfolge:
+            try:
+                return self._befehl(kandidat)
+            except Audiofehler as fehler:
+                PROTOKOLL.warning("Alarmton %s uebersprungen: %s", kandidat.name, fehler)
+                letzter_fehler = fehler
+        raise Audiofehler(f"Kein Alarmton abspielbar: {letzter_fehler}")
+
     def abspielen(self, datei: Optional[Path] = None):
-        datei = datei or self.datei
-        prozess = self._starte(datei, self._befehl(datei))
+        befehl = self._alarm_befehl(datei)
+        prozess = self._starte(befehl)
         with self._sperre:
             self._einmal_prozesse.add(prozess)
         return prozess
 
     def ende_abspielen(self) -> None:
-        self._starte(self.ende_datei, self._befehl(self.ende_datei))
+        self._starte(self._befehl(self.ende_datei))
 
     def daueralarm_starten(self, datei: Optional[Path] = None) -> None:
         with self._sperre:
             if self._daueraktiv:
                 return
-            self._dauerdatei = datei or self.datei
+        # Ausserhalb der Sperre, da eine ffmpeg-Umwandlung etwas dauern kann.
+        befehl = self._alarm_befehl(datei)
+        with self._sperre:
+            if self._daueraktiv:
+                return
+            self._dauerbefehl = befehl
             self._daueraktiv = True
             self._thread = threading.Thread(
                 target=self._dauerschleife,
@@ -375,9 +437,7 @@ class AudioAlarm:
                 if not self._daueraktiv:
                     break
                 try:
-                    self._prozess = self._starte(
-                        self._dauerdatei, self._befehl(self._dauerdatei)
-                    )
+                    self._prozess = self._starte(self._dauerbefehl)
                 except Audiofehler as fehler:
                     PROTOKOLL.error("%s", fehler)
                     self._prozess = None
@@ -489,7 +549,7 @@ def telegram_befehle_verarbeiten(
                 if logik.alarm_aktiv or status.snapshot()["alarmton_aktiv"]:
                     antwort = "Waehrend eines Alarms ist keine andere Wiedergabe moeglich."
                 elif not telegram.audio_datei.is_file():
-                    antwort = "Noch keine WAV-Datei hochgeladen."
+                    antwort = "Noch keine Audiodatei hochgeladen."
                 else:
                     audio.wiedergabe_stoppen()
                     if status.snapshot()["loop_aktiv"]:
@@ -583,7 +643,10 @@ def ueberwachung(
                         cfg.alarm_nach_sekunden,
                     )
                     audio.wiedergabe_stoppen()
-                    audio.daueralarm_starten()
+                    try:
+                        audio.daueralarm_starten()
+                    except Audiofehler as fehler:
+                        PROTOKOLL.error("Alarmton: %s", fehler)
                 elif ereignis == AlarmEreignis.STOPPEN:
                     PROTOKOLL.warning(
                         "Leistung unter Schwellenwert: Daueralarm gestoppt, Endton folgt."

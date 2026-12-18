@@ -7,7 +7,7 @@ Lokale Python-Anwendung für einen Shelly Plug S. Nach einer einstellbaren Verz�
 - Netzwerkfehler werden protokolliert und nicht als Gerätelaufzeit gewertet.
 - Autostart über einen systemd-Benutzerdienst.
 - Optionales LCD 20x4 mit PCF8574-I²C-Adapter für Leistung, Schwellenwert und Alarmstatus.
-- Optionaler Telegram-Bot für Status, Alarm- und Shelly-Steuerung sowie WAV-Wiedergabe mit Loop.
+- Optionaler Telegram-Bot für Status, Alarm- und Shelly-Steuerung sowie Wiedergabe hochgeladener Audiodateien mit Loop.
 
 ## Dateien
 
@@ -15,10 +15,11 @@ Lokale Python-Anwendung für einen Shelly Plug S. Nach einer einstellbaren Verz�
 |---|---|
 | `kuechenwaechter.py` | Anwendung und Kommandozeilen-Prüfungen |
 | `lcd.py` | Ansteuerung und Textdarstellung für das optionale LCD 20x4 |
-| `telegram_bot.py` | Telegram-API, Zugriffskontrolle, Befehle und WAV-Upload |
+| `telegram_bot.py` | Telegram-API, Zugriffskontrolle, Befehle und Audio-Upload |
 | `telegram.example.json` | Deaktivierte Beispielkonfiguration für den Telegram-Bot |
 | `config.json` | Shelly-Adresse, Schwellenwert, Zeiten und LCD-Einstellungen |
-| `alarm.wav` | Mitgelieferter Daueralarm |
+| `audio/alarm/` | Audiodateien für den Daueralarm; jeder Alarm wählt zufällig eine Datei |
+| `audio_formate.py` | Unterstützte Formate, Prüfung per `ffprobe` und WAV-Umwandlung per `ffmpeg` für `aplay` |
 | `alarm_ende.wav` | Einmaliger Endton nach Unterschreiten des Schwellenwerts |
 | `test_kuechenwaechter.py` | Automatisierte Tests ohne reale Hardware |
 | `test_telegram.py` | Telegram- und Fernsteuerungstests mit simulierten Schnittstellen |
@@ -95,7 +96,7 @@ chmod +x install.sh
 ./install.sh
 ```
 
-Das Skript installiert `python3`, `mpv`, `alsa-utils`, `curl` sowie die optional benötigten I²C-Werkzeuge, kopiert die Anwendung nach `$HOME/kuechenwaechter` und aktiviert den Autostart. Eine dort vorhandene `config.json` wird bei einer späteren Installation nicht überschrieben. Für die Paketinstallation wird einmalig Internetzugang benötigt.
+Das Skript installiert `python3`, `mpv`, `ffmpeg`, `alsa-utils`, `curl` sowie die optional benötigten I²C-Werkzeuge, kopiert die Anwendung nach `$HOME/kuechenwaechter` und aktiviert den Autostart. Eine dort vorhandene `config.json` wird bei einer späteren Installation nicht überschrieben. Für die Paketinstallation wird einmalig Internetzugang benötigt.
 
 ## 4. Konfiguration
 
@@ -112,7 +113,7 @@ Beispiel:
   "alarm_nach_sekunden": 60,
   "abfrageintervall_sekunden": 2,
   "http_timeout_sekunden": 3,
-  "alarm_datei": "alarm.wav",
+  "alarm_datei": "audio/alarm",
   "alarm_ende_datei": "alarm_ende.wav",
   "audio_player": "aplay",
   "audio_geraet": "plughw:CARD=Headphones,DEV=0",
@@ -129,13 +130,17 @@ Beispiel:
 | `alarm_nach_sekunden` | Durchgehende Aktivzeit bis zum Start des Daueralarms |
 | `abfrageintervall_sekunden` | Abstand zwischen zwei Messungen |
 | `http_timeout_sekunden` | Maximale Wartezeit einer HTTP-Anfrage |
-| `alarm_datei` | Daueralarm relativ zum Anwendungsverzeichnis oder absolut |
+| `alarm_datei` | Verzeichnis mit Alarmdateien oder eine einzelne Audiodatei, relativ zum Anwendungsverzeichnis oder absolut |
 | `alarm_ende_datei` | Einmaliger Endton relativ zum Anwendungsverzeichnis oder absolut |
 | `audio_player` | `auto` verwendet `afplay` auf macOS und `mpv` auf dem Pi; alternativ direkt `afplay`, `mpv` oder `aplay` |
 | `audio_geraet` | Optional ein ALSA-Gerät für `aplay` oder ein Audiogerät für `mpv`; leer verwendet die Standardeinstellung |
 | `lcd_aktiviert` | `true` aktiviert die LCD-Ausgabe; `false` deaktiviert sie |
 | `lcd_i2c_bus` | I²C-Bus des Raspberry Pi, beim Pi 4 normalerweise `1` |
 | `lcd_i2c_adresse` | Vom Scanner ermittelte Adresse, häufig `"0x27"` oder `"0x3F"` |
+
+Mit `"alarm_datei": "audio/alarm"` werden alle Audiodateien aus `audio/alarm/` berücksichtigt (WAV, MP3, AAC, M4A/MP4, OGG, OPUS, FLAC, WMA und AIFF). Jeder neue automatische Alarm und jeder Aufruf von `/alarm_an` wählt zufällig eine Datei aus. Während einer Dauerwiedergabe bleibt die Auswahl gleich; beim nächsten Alarm wird erneut gewählt. Weitere Alarmtöne werden einfach in diesem Verzeichnis abgelegt. Ein Neustart ist dafür nicht erforderlich.
+
+`mpv` spielt alle Formate direkt ab. Bei `"audio_player": "aplay"` wandelt `ffmpeg` Nicht-WAV-Dateien einmalig in eine PCM-WAV um und legt sie in `~/.cache/kuechenwaechter/wav/` ab. Beim Programmstart werden die Alarmtöne vorab umgewandelt, damit der Alarm ohne Verzögerung startet. Eine nicht lesbare Datei wird übersprungen und im Protokoll gemeldet; dann wird ein anderer Alarmton gewählt.
 
 Die Werte müssen am realen Gerät kalibriert werden. Bei stark schwankender Leistung stoppt jeder Messwert unter dem Schwellenwert den Daueralarm sofort und löst den Endton aus. Der Schwellenwert sollte deshalb niedrig genug sein, um normale Programmpausen nicht als Ende zu werten.
 
@@ -152,7 +157,7 @@ Lautstärke einstellen und Alarm direkt testen:
 
 ```bash
 amixer -c 0 sset PCM 100%
-aplay -D plughw:CARD=Headphones,DEV=0 "$HOME/kuechenwaechter/alarm.wav"
+aplay -D plughw:CARD=Headphones,DEV=0 "$HOME/kuechenwaechter/audio/alarm/alarm.wav"
 python3 "$HOME/kuechenwaechter/kuechenwaechter.py" --alarm-test
 ```
 
@@ -228,18 +233,18 @@ Befehle:
 | Befehl | Funktion |
 |---|---|
 | `/status` | Leistung, Shelly-Ausgang, Überwachung, Alarmton, Loop und Audiodatei |
-| `/alarm_an` | Mitgelieferten Alarmton wiederholt abspielen |
+| `/alarm_an` | Zufällige Audiodatei aus `audio/alarm/` wiederholt abspielen |
 | `/alarm_aus` | Alarmton stoppen; die Leistungsüberwachung bleibt eingeschaltet |
 | `/strom_an` | Shelly-Ausgang einschalten |
 | `/strom_aus` | Hinweis auf die erforderliche Bestätigung anzeigen |
 | `/strom_aus_bestaetigen` | Shelly-Ausgang wirklich ausschalten |
-| `/abspielen` | Zuletzt hochgeladene WAV-Datei abspielen |
+| `/abspielen` | Zuletzt hochgeladene Audiodatei abspielen |
 | `/loop_an` | Loop für die nächste Wiedergabe aktivieren |
 | `/loop_aus` | Loop für die nächste Wiedergabe deaktivieren |
 | `/wiedergabe_stop` | Hochgeladene Wiedergabe beenden |
 | `/hilfe` | Befehlsübersicht |
 
-Eine Audiodatei als Dokument an den Bot senden. Akzeptiert werden unkomprimierte PCM-WAV-Dateien mit einer oder zwei Kanälen, standardmäßig bis 10 MiB und 300 Sekunden. Eine neue Datei ersetzt die vorherige erst nach erfolgreicher Prüfung. MP3, OGG und Telegram-Sprachnachrichten werden von der aktuellen `aplay`-Ausgabe nicht unterstützt.
+Eine Audiodatei als Dokument an den Bot senden. Akzeptiert werden WAV, MP3, AAC, M4A/MP4, OGG, OPUS, FLAC, WMA und AIFF, standardmäßig bis 10 MiB und 300 Sekunden. Nicht-WAV-Dateien prüft `ffprobe` auf eine gültige Tonspur und die Dauer. Die Datei wird mit ihrer Endung als `audio_uploads/letzte.<endung>` gespeichert und ersetzt die vorherige erst nach erfolgreicher Prüfung. Telegram-Sprachnachrichten werden nicht angenommen; die Datei muss als Dokument gesendet werden.
 
 `telegram.json` und das Verzeichnis `audio_uploads/` sind in `.gitignore` eingetragen. Das Bot-Token gehört nicht in Git oder in Nachrichten an andere Personen.
 
@@ -293,6 +298,6 @@ systemctl --user disable kuechenwaechter.service
 python3 -m unittest -v test_kuechenwaechter.py test_telegram.py
 ```
 
-Die Tests benötigen weder einen Shelly noch `mpv`, ein LCD oder einen Telegram-Zugang. Sie prüfen die Alarm- und Resetlogik, Messfehler, Konfiguration, beide Shelly-API-Formen, die Audio- und Shelly-Steuerung, LCD-Ausgaben mit simuliertem Bus sowie Telegram-Befehle, Zugriffskontrolle und WAV-Uploads.
+Die Tests benötigen weder einen Shelly noch `mpv`, ein LCD oder einen Telegram-Zugang. Sie prüfen die Alarm- und Resetlogik, Messfehler, Konfiguration, beide Shelly-API-Formen, die Audio- und Shelly-Steuerung, LCD-Ausgaben mit simuliertem Bus sowie Telegram-Befehle, Zugriffskontrolle und Audio-Uploads. Die Formattests mit echten MP3-, AAC-, OGG- und FLAC-Dateien laufen nur, wenn `ffmpeg` installiert ist, und werden sonst übersprungen.
 
 Für einen schnellen Praxistest kann `alarm_nach_sekunden` vorübergehend auf `10` gesetzt werden. Danach den kalibrierten Wert wieder eintragen und den Dienst neu starten.

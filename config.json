@@ -4,7 +4,7 @@
   "alarm_nach_sekunden": 60,
   "abfrageintervall_sekunden": 2,
   "http_timeout_sekunden": 3,
-  "alarm_datei": "alarm.wav",
+  "alarm_datei": "audio/alarm",
   "alarm_ende_datei": "alarm_ende.wav",
   "audio_player": "aplay",
   "audio_geraet": "plughw:CARD=Headphones,DEV=0",

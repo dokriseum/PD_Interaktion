@@ -11,19 +11,26 @@ ZIELVERZEICHNIS="${HOME}/kuechenwaechter"
 DIENSTVERZEICHNIS="${HOME}/.config/systemd/user"
 
 sudo apt update
-sudo apt install --yes python3 mpv alsa-utils curl i2c-tools python3-smbus
+sudo apt install --yes python3 mpv ffmpeg alsa-utils curl i2c-tools python3-smbus
 
 if [[ "${QUELLVERZEICHNIS}" != "${ZIELVERZEICHNIS}" ]]; then
   mkdir -p "${ZIELVERZEICHNIS}"
   install -m 0755 "${QUELLVERZEICHNIS}/kuechenwaechter.py" "${ZIELVERZEICHNIS}/kuechenwaechter.py"
   install -m 0644 "${QUELLVERZEICHNIS}/lcd.py" "${ZIELVERZEICHNIS}/lcd.py"
   install -m 0644 "${QUELLVERZEICHNIS}/telegram_bot.py" "${ZIELVERZEICHNIS}/telegram_bot.py"
+  install -m 0644 "${QUELLVERZEICHNIS}/audio_formate.py" "${ZIELVERZEICHNIS}/audio_formate.py"
   install -m 0644 "${QUELLVERZEICHNIS}/telegram.example.json" "${ZIELVERZEICHNIS}/telegram.example.json"
   install -m 0755 "${QUELLVERZEICHNIS}/alarm.py" "${ZIELVERZEICHNIS}/alarm.py"
-  install -m 0644 "${QUELLVERZEICHNIS}/alarm.wav" "${ZIELVERZEICHNIS}/alarm.wav"
+  mkdir -p "${ZIELVERZEICHNIS}/audio/alarm"
+  find "${QUELLVERZEICHNIS}/audio/alarm" -maxdepth 1 -type f \
+    \( -iname '*.wav' -o -iname '*.mp3' -o -iname '*.aac' -o -iname '*.m4a' -o -iname '*.mp4' \
+       -o -iname '*.ogg' -o -iname '*.oga' -o -iname '*.opus' -o -iname '*.flac' -o -iname '*.wma' \
+       -o -iname '*.aif' -o -iname '*.aiff' \) \
+    -exec install -m 0644 {} "${ZIELVERZEICHNIS}/audio/alarm/" \;
   install -m 0644 "${QUELLVERZEICHNIS}/alarm_ende.wav" "${ZIELVERZEICHNIS}/alarm_ende.wav"
   install -m 0644 "${QUELLVERZEICHNIS}/test_kuechenwaechter.py" "${ZIELVERZEICHNIS}/test_kuechenwaechter.py"
   install -m 0644 "${QUELLVERZEICHNIS}/test_telegram.py" "${ZIELVERZEICHNIS}/test_telegram.py"
+  install -m 0644 "${QUELLVERZEICHNIS}/test_audio_formate.py" "${ZIELVERZEICHNIS}/test_audio_formate.py"
 fi
 
 if [[ ! -f "${ZIELVERZEICHNIS}/config.json" ]]; then

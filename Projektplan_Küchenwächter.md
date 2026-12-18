@@ -103,7 +103,7 @@ Der Standard-Access-Point eines Shelly ist im Auslieferungszustand üblicherweis
 | Bluetooth-Musikbox | 1 | Mit Kopplungsmodus und eigener Stromversorgung |
 | Zu überwachendes Haushaltsgerät | 1 | Anschlusswerte vorher prüfen |
 | Temporärer Internetzugang oder Ethernet | nach Bedarf | Für Betriebssystem- und Paketinstallation |
-| Audiodatei | 1 | WAV oder MP3, im Beispiel `alarm.wav` |
+| Audiodateien | beliebig | WAV, MP3, AAC, OGG, FLAC u. a. im Verzeichnis `audio/alarm/` |
 
 ### Software
 
@@ -278,7 +278,7 @@ pactl set-default-sink "NAME_DES_BLUETOOTH_AUSGANGS"
 Testwiedergabe:
 
 ```bash
-mpv /PFAD/ZUR/alarm.wav
+mpv /PFAD/ZUR/audio/alarm/alarm.wav
 ```
 
 Erst fortfahren, wenn der Ton tatsächlich über die Musikbox hörbar ist.
@@ -297,7 +297,7 @@ Dort die folgenden Dateien anlegen:
 ```text
 kuechenwaechter.py
 config.json
-alarm.wav
+audio/alarm/alarm.wav
 test_kuechenwaechter.py
 ```
 
@@ -310,7 +310,7 @@ test_kuechenwaechter.py
   "alarm_nach_sekunden": 60,
   "aus_reset_sekunden": 30,
   "abfrageintervall_sekunden": 2,
-  "alarm_datei": "alarm.wav"
+  "alarm_datei": "audio/alarm"
 }
 ```
 
@@ -321,7 +321,7 @@ test_kuechenwaechter.py
 | `alarm_nach_sekunden` | Erforderliche durchgehende Aktivzeit bis zum Alarm |
 | `aus_reset_sekunden` | Erforderliche Zeit unter dem Schwellenwert für einen neuen Alarmzyklus |
 | `abfrageintervall_sekunden` | Wartezeit zwischen zwei Messungen |
-| `alarm_datei` | Relativer oder absoluter Pfad zur Audiodatei |
+| `alarm_datei` | Relativer oder absoluter Pfad zum Alarmverzeichnis oder zu einer einzelnen Audiodatei |
 
 ### 9.3 Datei `kuechenwaechter.py`
 
@@ -332,6 +332,7 @@ Das folgende Programm ist vollständig und kann direkt übernommen werden.
 """Kuechenwaechter: Shelly-Leistung lokal ueberwachen und Alarm abspielen."""
 
 import json
+import random
 import shutil
 import subprocess
 import time
@@ -351,7 +352,7 @@ class Konfiguration:
     alarm_nach_sekunden: float = 60.0
     aus_reset_sekunden: float = 30.0
     abfrageintervall_sekunden: float = 2.0
-    alarm_datei: str = "alarm.wav"
+    alarm_datei: str = "audio/alarm"
 
     @classmethod
     def laden(cls, pfad: Path):
@@ -471,8 +472,13 @@ def main():
 
     if shutil.which("mpv") is None:
         raise SystemExit("mpv fehlt. Installation: sudo apt install mpv")
-    if not alarm_datei.is_file():
-        raise SystemExit(f"Audiodatei fehlt: {alarm_datei}")
+    alarm_dateien = (
+        sorted(alarm_datei.glob("*.wav"))
+        if alarm_datei.is_dir()
+        else [alarm_datei]
+    )
+    if not alarm_dateien or not all(datei.is_file() for datei in alarm_dateien):
+        raise SystemExit(f"Alarmdateien fehlen: {alarm_datei}")
 
     shelly = Shelly(cfg.shelly_url)
     logik = AlarmLogik(cfg)
@@ -489,7 +495,7 @@ def main():
                     "Sekunden erreicht.",
                     flush=True,
                 )
-                alarm_abspielen(alarm_datei)
+                alarm_abspielen(random.choice(alarm_dateien))
 
         except Messfehler as fehler:
             logik.bei_messfehler()
@@ -738,7 +744,7 @@ Die erste Ausbaustufe gilt als fertig, wenn:
 | Bluetooth-Kopplung schlägt fehl | Musikbox nicht im Kopplungsmodus oder bereits anderweitig verbunden | Andere Verbindungen trennen, Kopplungsmodus aktivieren, Vorgang wiederholen |
 | Musikbox verbunden, aber kein Ton | Falscher Standard-Audioausgang | `pactl list sinks short` und `pactl set-default-sink ...` prüfen |
 | `mpv` nicht gefunden | Paket fehlt | `sudo apt install mpv` bei verfügbarer Paketquelle installieren |
-| Audiodatei fehlt | Dateiname oder Ablageort falsch | Datei ins Projektverzeichnis legen oder `alarm_datei` anpassen |
+| Audiodatei fehlt | Dateiname oder Ablageort falsch | Audiodateien nach `audio/alarm/` legen oder `alarm_datei` anpassen |
 | Alarm kommt zu früh oder zu spät | Schwellenwert beziehungsweise Zeitkonfiguration ungeeignet | Messwerte beobachten und Konfiguration kalibrieren |
 | Geschirrspüler löst mehrfach Alarm aus | Programmpausen werden als Ausschalten gewertet | `aus_reset_sekunden` erhöhen und Schwellenwert prüfen |
 | Kein Alarm trotz laufendem Gerät | Verbrauch liegt unter dem Schwellenwert oder Frist wird durch Lastabfall neu gestartet | Laufende Protokollwerte prüfen und Schwelle anpassen |

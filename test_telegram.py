@@ -1,5 +1,7 @@
 import io
 import queue
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,15 +96,46 @@ class TelegramBotTest(unittest.TestCase):
         self.assertIn("12.5 W", text)
         self.assertIn("Shelly-Ausgang: an", text)
 
-    def test_nicht_wav_wird_abgelehnt(self):
+    def test_nicht_unterstuetztes_format_wird_abgelehnt(self):
         self.bot._verarbeite_update(
-            self.update(dokument={"file_id": "x", "file_name": "ton.mp3"})
+            self.update(dokument={"file_id": "x", "file_name": "ton.txt"})
         )
-        self.assertIn("WAV", self.bot.senden.call_args.args[1])
+        self.assertIn("MP3", self.bot.senden.call_args.args[1])
         self.bot._oeffner.assert_not_called()
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg nicht installiert")
+    def test_gueltige_mp3_wird_mit_endung_gespeichert(self):
+        mp3_pfad = Path(self.verzeichnis.name) / "quelle.mp3"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+             "sine=frequency=880:duration=1", str(mp3_pfad)],
+            check=True,
+        )
+        mp3 = mp3_pfad.read_bytes()
+        alte_wav = self.bot.audio_datei
+        alte_wav.write_bytes(Path("audio/alarm/alarm.wav").read_bytes())
+        self.bot._api = Mock(return_value={"file_path": "dateien/ton.mp3"})
+        self.bot._oeffner = Mock(return_value=io.BytesIO(mp3))
+        self.bot._verarbeite_update(
+            self.update(dokument={"file_id": "x", "file_name": "Ton.MP3"})
+        )
+        self.assertEqual(self.bot.audio_datei.name, "letzte.mp3")
+        self.assertEqual(self.bot.audio_datei.read_bytes(), mp3)
+        self.assertFalse(alte_wav.exists())
+        self.assertIn("MP3", self.bot.senden.call_args.args[1])
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "ffmpeg nicht installiert")
+    def test_kaputte_mp3_wird_abgelehnt(self):
+        self.bot._api = Mock(return_value={"file_path": "dateien/kaputt.mp3"})
+        self.bot._oeffner = Mock(return_value=io.BytesIO(b"keine mp3" * 100))
+        self.bot._verarbeite_update(
+            self.update(dokument={"file_id": "x", "file_name": "kaputt.mp3"})
+        )
+        self.assertIn("abgelehnt", self.bot.senden.call_args.args[1])
+        self.assertFalse(list(Path(self.verzeichnis.name).rglob("letzte.mp3")))
+
     def test_gueltige_wav_wird_gespeichert(self):
-        wav = Path("alarm.wav").read_bytes()
+        wav = Path("audio/alarm/alarm.wav").read_bytes()
         self.bot._api = Mock(return_value={"file_path": "dateien/ton.wav"})
         self.bot._oeffner = Mock(return_value=io.BytesIO(wav))
         self.bot._verarbeite_update(
@@ -114,16 +147,16 @@ class TelegramBotTest(unittest.TestCase):
         self.assertTrue(self.status.snapshot()["audio_vorhanden"])
 
     def test_ungueltiger_upload_erhaelt_vorherige_datei(self):
-        self.bot.audio_datei.write_bytes(Path("alarm.wav").read_bytes())
+        self.bot.audio_datei.write_bytes(Path("audio/alarm/alarm.wav").read_bytes())
         self.bot._api = Mock(return_value={"file_path": "dateien/kaputt.wav"})
         self.bot._oeffner = Mock(return_value=io.BytesIO(b"keine wav"))
         self.bot._verarbeite_update(
             self.update(dokument={"file_id": "x", "file_name": "kaputt.wav"})
         )
         self.assertEqual(
-            self.bot.audio_datei.read_bytes(), Path("alarm.wav").read_bytes()
+            self.bot.audio_datei.read_bytes(), Path("audio/alarm/alarm.wav").read_bytes()
         )
-        self.assertFalse(self.bot.audio_datei.with_suffix(".tmp").exists())
+        self.assertFalse(self.bot._temporaer().exists())
 
 
 class TelegramSteuerungTest(unittest.TestCase):
