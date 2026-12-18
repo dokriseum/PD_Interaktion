@@ -227,10 +227,9 @@ Befehle:
 
 | Befehl | Funktion |
 |---|---|
-| `/status` | Leistung, Shelly-Ausgang, Überwachung, Alarm, Loop und Audiodatei |
-| `/alarm_an` | Überwachung einschalten |
-| `/alarm_aus` | Überwachung und Wiedergabe ausschalten |
-| `/alarm_stop` | Aktuellen Alarm beenden; bei hoher Leistung beginnt ein neuer Vorlauf |
+| `/status` | Leistung, Shelly-Ausgang, Überwachung, Alarmton, Loop und Audiodatei |
+| `/alarm_an` | Mitgelieferten Alarmton wiederholt abspielen |
+| `/alarm_aus` | Alarmton stoppen; die Leistungsüberwachung bleibt eingeschaltet |
 | `/strom_an` | Shelly-Ausgang einschalten |
 | `/strom_aus` | Hinweis auf die erforderliche Bestätigung anzeigen |
 | `/strom_aus_bestaetigen` | Shelly-Ausgang wirklich ausschalten |

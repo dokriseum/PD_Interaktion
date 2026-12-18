@@ -16,9 +16,8 @@ from urllib.error import URLError
 PROTOKOLL = logging.getLogger("kuechenwaechter.telegram")
 HILFE = """Verfuegbare Befehle:
 /status - aktuelle Werte
-/alarm_an - Ueberwachung einschalten
-/alarm_aus - Ueberwachung ausschalten
-/alarm_stop - aktuellen Alarm beenden
+/alarm_an - Alarmton wiederholt abspielen
+/alarm_aus - Alarmton stoppen
 /strom_an - Shelly einschalten
 /strom_aus - Ausschaltung vorbereiten
 /strom_aus_bestaetigen - Shelly wirklich ausschalten
@@ -109,6 +108,7 @@ class Betriebsstatus:
             "leistung": None,
             "shelly_ausgang": None,
             "alarm_aktiv": False,
+            "alarmton_aktiv": False,
             "messfehler": None,
             "loop_aktiv": False,
             "audio_vorhanden": False,
@@ -136,7 +136,7 @@ class Betriebsstatus:
             f"Ueberwachung: {an_aus(werte['ueberwachung_aktiv'])}",
             f"Leistung: {leistung_text}",
             f"Shelly-Ausgang: {an_aus(werte['shelly_ausgang'])}",
-            f"Alarm: {'aktiv' if werte['alarm_aktiv'] else 'bereit'}",
+            f"Alarmton: {'aktiv' if werte['alarm_aktiv'] or werte['alarmton_aktiv'] else 'aus'}",
             f"Loop: {an_aus(werte['loop_aktiv'], 'aus')}",
             f"Audiodatei: {'vorhanden' if werte['audio_vorhanden'] else 'keine'}",
         ]
@@ -149,7 +149,6 @@ class TelegramBot:
     AKTIONEN = {
         "/alarm_an": "alarm_an",
         "/alarm_aus": "alarm_aus",
-        "/alarm_stop": "alarm_stop",
         "/strom_an": "strom_an",
         "/strom_aus_bestaetigen": "strom_aus",
         "/abspielen": "abspielen",

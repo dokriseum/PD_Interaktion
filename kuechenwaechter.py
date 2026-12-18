@@ -467,19 +467,15 @@ def telegram_befehle_verarbeiten(
         )
         try:
             if befehl.aktion == "alarm_an":
-                logik.zuruecksetzen()
-                status.aktualisieren(ueberwachung_aktiv=True, alarm_aktiv=False)
-                antwort = "Ueberwachung eingeschaltet."
+                audio.wiedergabe_stoppen()
+                audio.daueralarm_starten()
+                status.aktualisieren(alarmton_aktiv=True)
+                antwort = "Alarmton wird wiederholt abgespielt. Stoppen mit /alarm_aus."
             elif befehl.aktion == "alarm_aus":
                 logik.zuruecksetzen()
-                audio.wiedergabe_stoppen()
-                status.aktualisieren(ueberwachung_aktiv=False, alarm_aktiv=False)
-                antwort = "Ueberwachung und Wiedergabe ausgeschaltet."
-            elif befehl.aktion == "alarm_stop":
-                logik.zuruecksetzen()
-                audio.wiedergabe_stoppen()
-                status.aktualisieren(alarm_aktiv=False)
-                antwort = "Alarm beendet. Bei weiterhin hoher Leistung startet der Vorlauf erneut."
+                audio.daueralarm_stoppen()
+                status.aktualisieren(alarm_aktiv=False, alarmton_aktiv=False)
+                antwort = "Alarmton ausgeschaltet. Bei weiterhin hoher Leistung startet der automatische Vorlauf erneut."
             elif befehl.aktion in ("strom_an", "strom_aus"):
                 einschalten = befehl.aktion == "strom_an"
                 shelly.schalten(einschalten)
@@ -490,7 +486,7 @@ def telegram_befehle_verarbeiten(
                 status.aktualisieren(loop_aktiv=loop)
                 antwort = f"Loop {'eingeschaltet' if loop else 'ausgeschaltet'}; gilt bei der naechsten Wiedergabe."
             elif befehl.aktion == "abspielen":
-                if logik.alarm_aktiv:
+                if logik.alarm_aktiv or status.snapshot()["alarmton_aktiv"]:
                     antwort = "Waehrend eines Alarms ist keine andere Wiedergabe moeglich."
                 elif not telegram.audio_datei.is_file():
                     antwort = "Noch keine WAV-Datei hochgeladen."
@@ -503,8 +499,8 @@ def telegram_befehle_verarbeiten(
                         audio.abspielen(telegram.audio_datei)
                         antwort = "Wiedergabe gestartet."
             elif befehl.aktion == "wiedergabe_stop":
-                if logik.alarm_aktiv:
-                    antwort = "Zum Stoppen des Alarms /alarm_stop verwenden."
+                if logik.alarm_aktiv or status.snapshot()["alarmton_aktiv"]:
+                    antwort = "Zum Stoppen des Alarmtons /alarm_aus verwenden."
                 else:
                     audio.wiedergabe_stoppen()
                     antwort = "Wiedergabe beendet."
@@ -593,6 +589,7 @@ def ueberwachung(
                         "Leistung unter Schwellenwert: Daueralarm gestoppt, Endton folgt."
                     )
                     audio.daueralarm_stoppen()
+                    status.aktualisieren(alarmton_aktiv=False)
                     try:
                         audio.ende_abspielen()
                     except Audiofehler as fehler:

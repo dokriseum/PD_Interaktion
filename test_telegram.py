@@ -145,13 +145,24 @@ class TelegramSteuerungTest(unittest.TestCase):
             self.logik,
         )
 
-    def test_strom_schalten_und_alarm_deaktivieren(self):
+    def test_alarm_an_startet_alarmton(self):
+        self.verarbeiten("alarm_an")
+        self.audio.daueralarm_starten.assert_called_once_with()
+        self.assertTrue(self.status.snapshot()["alarmton_aktiv"])
+        self.assertTrue(self.status.snapshot()["ueberwachung_aktiv"])
+        self.assertIn("Alarmton", self.telegram.senden.call_args.args[1])
+
+    def test_strom_schalten_und_alarmton_stoppen(self):
         self.verarbeiten("strom_an")
         self.shelly.schalten.assert_called_with(True)
         self.assertTrue(self.status.snapshot()["shelly_ausgang"])
+        self.status.aktualisieren(alarmton_aktiv=True)
+        self.logik.alarm_aktiv = True
         self.verarbeiten("alarm_aus")
-        self.audio.wiedergabe_stoppen.assert_called()
-        self.assertFalse(self.status.snapshot()["ueberwachung_aktiv"])
+        self.audio.daueralarm_stoppen.assert_called()
+        self.assertFalse(self.status.snapshot()["alarmton_aktiv"])
+        self.assertFalse(self.status.snapshot()["alarm_aktiv"])
+        self.assertTrue(self.status.snapshot()["ueberwachung_aktiv"])
 
     def test_loop_spielt_hochgeladene_datei(self):
         with tempfile.TemporaryDirectory() as verzeichnis:
